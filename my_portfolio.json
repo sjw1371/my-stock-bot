@@ -116,8 +116,8 @@
           "name": "존슨앤존슨 (JNJ)",
           "shares": 5.0,
           "avg_price": 267.05,
+          "target_weight": 0.25,
           "dividend_yield": 3.2,
-          "target_weight": 0.15,
           "asset_category": "💰 고배당 & 인컴"
         },
         {
@@ -125,8 +125,8 @@
           "name": "MUU (MUU)",
           "shares": 4.08,
           "avg_price": 39.23,
+          "target_weight": 0.25,
           "dividend_yield": 0.0,
-          "target_weight": 0.05,
           "asset_category": "🚀 퀀트 스윙 & 모멘텀"
         },
         {
@@ -134,8 +134,8 @@
           "name": "익스페디터스",
           "shares": 8.34,
           "avg_price": 192.31,
+          "target_weight": 0.25,
           "dividend_yield": 0.8,
-          "target_weight": 0.1,
           "asset_category": "🚀 퀀트 스윙 & 모멘텀"
         },
         {
@@ -143,8 +143,8 @@
           "name": "샌디스크",
           "shares": 20.0,
           "avg_price": 111.85,
+          "target_weight": 0.25,
           "dividend_yield": 0.0,
-          "target_weight": 0.1,
           "asset_category": "🚀 퀀트 스윙 & 모멘텀"
         }
       ],
@@ -195,8 +195,8 @@
           "name": "비트코인 (BTC)",
           "shares": 0.00022697,
           "avg_price": 115230000,
-          "dividend_yield": 0.0,
           "target_weight": 0.01,
+          "dividend_yield": 0.0,
           "asset_category": "🪙 대체자산 (코인)"
         },
         {
@@ -204,8 +204,8 @@
           "name": "IRP",
           "shares": 1.0,
           "avg_price": 2958279,
+          "target_weight": 0.99,
           "dividend_yield": 0.0,
-          "target_weight": 0.05,
           "asset_category": "🌱 글로벌 코어 지수"
         }
       ],
