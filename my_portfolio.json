@@ -10,8 +10,8 @@
           "name": "TIGER 미국S&P500",
           "shares": 126,
           "avg_price": 25500,
-          "dividend_yield": 0.9,
           "target_weight": 0.3,
+          "dividend_yield": 0.9,
           "asset_category": "🌱 글로벌 코어 지수"
         },
         {
@@ -19,8 +19,8 @@
           "name": "KODEX 미국AI전력핵심인프라",
           "shares": 179,
           "avg_price": 22556,
-          "dividend_yield": 0.4,
           "target_weight": 0.15,
+          "dividend_yield": 0.4,
           "asset_category": "🤖 테마 & 미래혁신"
         },
         {
@@ -28,8 +28,8 @@
           "name": "ACE 미국배당다우존스",
           "shares": 195,
           "avg_price": 14224,
+          "target_weight": 0.3,
           "dividend_yield": 2.8,
-          "target_weight": 0.2,
           "asset_category": "💰 고배당 & 인컴"
         },
         {
@@ -37,8 +37,8 @@
           "name": "TIGER 200",
           "shares": 20,
           "avg_price": 99059,
-          "dividend_yield": 1.0,
           "target_weight": 0.1,
+          "dividend_yield": 1.0,
           "asset_category": "🌱 글로벌 코어 지수"
         },
         {
@@ -46,34 +46,25 @@
           "name": "TIGER 차이나휴머노이드로봇",
           "shares": 279,
           "avg_price": 11618,
-          "dividend_yield": 0.3,
           "target_weight": 0.1,
+          "dividend_yield": 0.3,
           "asset_category": "🤖 테마 & 미래혁신"
         },
         {
-          "ticker": "475720.KS",
+          "ticker": "475720",
           "name": "RISE 200위클리커버드콜",
           "shares": 40,
           "avg_price": 12174,
-          "dividend_yield": 16.3,
           "target_weight": 0.05,
+          "dividend_yield": 18.2,
           "asset_category": "🌱 글로벌 코어 지수"
-        },
-        {
-          "ticker": "453850.KS",
-          "name": "ACE 미국30년국채액티브(H)",
-          "shares": 0,
-          "avg_price": 8600,
-          "dividend_yield": 4.2,
-          "target_weight": 0.1,
-          "asset_category": "💰 고배당 & 인컴"
         }
       ],
       "net_deposit": 15000000
     },
     "일반계좌(국내)": {
       "type": "단기/배당",
-      "cash_krw": 1710,
+      "cash_krw": 301726,
       "cash_usd": 0.0,
       "holdings": [
         {
@@ -81,8 +72,8 @@
           "name": "ACE 미국배당다우존스",
           "shares": 107,
           "avg_price": 13684,
-          "dividend_yield": 2.8,
           "target_weight": 0.4,
+          "dividend_yield": 2.8,
           "asset_category": "💰 고배당 & 인컴"
         },
         {
@@ -90,8 +81,8 @@
           "name": "TIGER 미국S&P500",
           "shares": 44,
           "avg_price": 24726,
-          "dividend_yield": 0.9,
           "target_weight": 0.3,
+          "dividend_yield": 0.9,
           "asset_category": "🌱 글로벌 코어 지수"
         },
         {
@@ -99,17 +90,17 @@
           "name": "PLUS 글로벌휴머노이드로봇액티브",
           "shares": 120,
           "avg_price": 20631,
-          "dividend_yield": 0.5,
           "target_weight": 0.3,
+          "dividend_yield": 0.5,
           "asset_category": "🤖 테마 & 미래혁신"
         }
       ],
-      "net_deposit": 1400000
+      "net_deposit": 1700000
     },
     "일반계좌(해외)": {
       "type": "단기퀀트스윙",
       "cash_krw": 0,
-      "cash_usd": 2416.1,
+      "cash_usd": 2422.96,
       "holdings": [
         {
           "ticker": "JNJ",
@@ -152,7 +143,7 @@
     },
     "ISA": {
       "type": "장기적립",
-      "cash_krw": 557,
+      "cash_krw": 342409,
       "cash_usd": 0.0,
       "holdings": [
         {
@@ -160,8 +151,8 @@
           "name": "RISE 미국나스닥100",
           "shares": 148,
           "avg_price": 30276,
-          "dividend_yield": 0.5,
           "target_weight": 0.5,
+          "dividend_yield": 0.5,
           "asset_category": "🌱 글로벌 코어 지수"
         },
         {
@@ -169,21 +160,21 @@
           "name": "SOL 미국배당다우존스",
           "shares": 197,
           "avg_price": 13805,
-          "dividend_yield": 3.0,
           "target_weight": 0.35,
+          "dividend_yield": 3.0,
           "asset_category": "💰 고배당 & 인컴"
         },
         {
-          "ticker": "453850.KS",
-          "name": "ACE 미국30년국채액티브(H)",
-          "shares": 0,
-          "avg_price": 8600,
-          "dividend_yield": 4.2,
+          "ticker": "476760",
+          "name": "ACE 미국30년국채액티브",
+          "shares": 30,
+          "avg_price": 8570,
           "target_weight": 0.15,
+          "dividend_yield": 4.2,
           "asset_category": "💰 고배당 & 인컴"
         }
       ],
-      "net_deposit": 7132000
+      "net_deposit": 7732000
     },
     "IRP및코인": {
       "type": "자산배분",
@@ -203,7 +194,7 @@
           "ticker": "IRP",
           "name": "IRP",
           "shares": 1.0,
-          "avg_price": 2958279,
+          "avg_price": 2865523,
           "target_weight": 0.99,
           "dividend_yield": 0.0,
           "asset_category": "🌱 글로벌 코어 지수"
@@ -332,6 +323,12 @@
       "equity": 36058319.0,
       "cost": 37632000.0,
       "return_pct": -4.18
+    },
+    {
+      "date": "2026-11-28",
+      "equity": 37472834.0,
+      "cost": 38532000.0,
+      "return_pct": -2.75
     }
   ],
   "target_allocation": {
