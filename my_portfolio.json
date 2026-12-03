@@ -2,7 +2,7 @@
   "accounts": {
     "연금저축펀드": {
       "type": "장기적립",
-      "cash_krw": 3683,
+      "cash_krw": 10082,
       "cash_usd": 0.0,
       "holdings": [
         {
@@ -51,7 +51,7 @@
           "asset_category": "🤖 테마 & 미래혁신"
         },
         {
-          "ticker": "475720",
+          "ticker": "475720.KS",
           "name": "RISE 200위클리커버드콜",
           "shares": 40,
           "avg_price": 12174,
@@ -64,7 +64,7 @@
     },
     "일반계좌(국내)": {
       "type": "단기/배당",
-      "cash_krw": 301726,
+      "cash_krw": 8997,
       "cash_usd": 0.0,
       "holdings": [
         {
@@ -89,18 +89,18 @@
           "ticker": "0035T0.KS",
           "name": "PLUS 글로벌휴머노이드로봇액티브",
           "shares": 120,
-          "avg_price": 20631,
+          "avg_price": 20488,
           "target_weight": 0.3,
           "dividend_yield": 0.5,
           "asset_category": "🤖 테마 & 미래혁신"
         }
       ],
-      "net_deposit": 1700000
+      "net_deposit": 1490000
     },
     "일반계좌(해외)": {
       "type": "단기퀀트스윙",
       "cash_krw": 0,
-      "cash_usd": 2422.96,
+      "cash_usd": 1531.91,
       "holdings": [
         {
           "ticker": "JNJ",
@@ -132,8 +132,8 @@
         {
           "ticker": "SNDK",
           "name": "샌디스크",
-          "shares": 20.0,
-          "avg_price": 111.85,
+          "shares": 30.0,
+          "avg_price": 104.27,
           "target_weight": 0.25,
           "dividend_yield": 0.0,
           "asset_category": "🚀 퀀트 스윙 & 모멘텀"
@@ -143,14 +143,14 @@
     },
     "ISA": {
       "type": "장기적립",
-      "cash_krw": 342409,
+      "cash_krw": 154339,
       "cash_usd": 0.0,
       "holdings": [
         {
           "ticker": "368590.KS",
           "name": "RISE 미국나스닥100",
-          "shares": 148,
-          "avg_price": 30276,
+          "shares": 151,
+          "avg_price": 30201,
           "target_weight": 0.5,
           "dividend_yield": 0.5,
           "asset_category": "🌱 글로벌 코어 지수"
@@ -158,17 +158,17 @@
         {
           "ticker": "446720.KS",
           "name": "SOL 미국배당다우존스",
-          "shares": 197,
+          "shares": 204,
           "avg_price": 13805,
           "target_weight": 0.35,
           "dividend_yield": 3.0,
           "asset_category": "💰 고배당 & 인컴"
         },
         {
-          "ticker": "476760",
+          "ticker": "476760.KS",
           "name": "ACE 미국30년국채액티브",
-          "shares": 30,
-          "avg_price": 8570,
+          "shares": 32,
+          "avg_price": 8596,
           "target_weight": 0.15,
           "dividend_yield": 4.2,
           "asset_category": "💰 고배당 & 인컴"
@@ -194,7 +194,7 @@
           "ticker": "IRP",
           "name": "IRP",
           "shares": 1.0,
-          "avg_price": 2865523,
+          "avg_price": 2894095,
           "target_weight": 0.99,
           "dividend_yield": 0.0,
           "asset_category": "🌱 글로벌 코어 지수"
@@ -329,6 +329,12 @@
       "equity": 37472834.0,
       "cost": 38532000.0,
       "return_pct": -2.75
+    },
+    {
+      "date": "2026-12-03",
+      "equity": 37858980.0,
+      "cost": 38322000.0,
+      "return_pct": -1.21
     }
   ],
   "target_allocation": {

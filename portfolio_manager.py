@@ -13,9 +13,83 @@ import re
 import io
 import pandas as pd
 import numpy as np
+import requests
 import yfinance as yf
 from datetime import datetime
-from data_fetch import extract_single_stock_df
+from data_fetch import extract_single_stock_df, clean_ticker
+
+_NON_MARKET_TICKERS = {"IRP", "CASH"}
+_KRX_CODE_RE = re.compile(r'^\d[0-9A-Z]{5}$')
+
+
+def normalize_portfolio_ticker(ticker: str) -> str:
+    """
+    포트폴리오 보유 종목 티커를 실시간 시세 조회 가능한 표준 형식으로 정규화.
+    - 6자리 국내(KRX) 종목/ETF 코드(숫자 및 0053L0 등 영숫자)에 .KS/.KQ 자동 부여
+    - IRP, CASH 등 비시장 자리표시자는 그대로 유지
+    """
+    tk = str(ticker or "").strip().upper()
+    if not tk or tk in _NON_MARKET_TICKERS:
+        return tk
+    if tk.endswith(".KS") or tk.endswith(".KQ"):
+        return tk
+    if _KRX_CODE_RE.match(tk):
+        return clean_ticker(tk)
+    return tk
+
+
+def _strip_krx_suffix(ticker: str) -> str:
+    tk = str(ticker or "").strip().upper()
+    if tk.endswith(".KS") or tk.endswith(".KQ"):
+        return tk[:-3]
+    return tk
+
+
+def _fetch_krx_price_naver(code_6: str) -> float:
+    """네이버 금융 실시간 API를 통한 국내 주식/ETF 현재가 백업 수집"""
+    code = _strip_krx_suffix(code_6)
+    if not _KRX_CODE_RE.match(code):
+        return 0.0
+    try:
+        url = f"https://polling.finance.naver.com/api/realtime/domestic/stock/{code}"
+        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=4)
+        if resp.status_code == 200:
+            datas = resp.json().get("datas", [])
+            if datas:
+                raw_p = str(datas[0].get("closePrice", "")).replace(",", "").strip()
+                if raw_p:
+                    val = float(raw_p)
+                    if val > 0:
+                        return val
+    except Exception:
+        pass
+    return 0.0
+
+
+def _build_tech_metrics(close_s: pd.Series, override_price: float = 0.0) -> tuple:
+    """종가 시리즈와 보정 현재가로부터 실시간 가격 및 이동평균 지표 딕셔너리 생성"""
+    clean_s = close_s.dropna() if close_s is not None else pd.Series(dtype=float)
+    if clean_s.empty and override_price <= 0:
+        return 0.0, {}
+
+    curr_p = override_price if override_price > 0 else float(clean_s.iloc[-1])
+    if clean_s.empty:
+        ma20 = ma50 = ma200 = curr_p
+    else:
+        ma20 = float(clean_s.rolling(20, min_periods=1).mean().iloc[-1])
+        ma50 = float(clean_s.rolling(50, min_periods=1).mean().iloc[-1])
+        ma200 = float(clean_s.rolling(200, min_periods=1).mean().iloc[-1]) if len(clean_s) >= 60 else ma50
+
+    return curr_p, {
+        'curr': curr_p,
+        'ma20': ma20,
+        'ma50': ma50,
+        'ma200': ma200,
+        'above_ma20': curr_p >= ma20,
+        'above_ma50': curr_p >= ma50,
+        'above_ma200': curr_p >= ma200,
+        'disp_20': ((curr_p - ma20) / ma20) * 100 if ma20 > 0 else 0.0
+    }
 
 PORTFOLIO_FILE = os.path.join(os.path.dirname(__file__), "my_portfolio.json")
 
@@ -116,7 +190,7 @@ def classify_asset_category(ticker: str, name: str) -> str:
         
     # 배당 및 인컴 (고배당주 및 미국 30년 국채/월배당 채권형 ETF)
     if any(k in name_u for k in ["배당", "커버드콜", "인컴", "리츠", "인프라", "위클리", "국채", "채권", "30년", "SOFR", "금리"]) or ticker_u in [
-        "KO", "JNJ", "FAST", "AES", "SCHD", "JEPI", "O", "MO", "402970.KS", "446720.KS", "475720.KS", "453850.KS", "TLT", "IEF", "SGOV"
+        "KO", "JNJ", "FAST", "AES", "SCHD", "JEPI", "O", "MO", "402970.KS", "446720.KS", "475720.KS", "475720", "453850.KS", "453850", "476760.KS", "476760", "TLT", "IEF", "SGOV"
     ]:
         return "💰 고배당 & 인컴"
         
@@ -198,55 +272,78 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
     exchange_rate = fetch_live_exchange_rate()
     accounts = portfolio_data.get("accounts", {})
 
-    # 1. 모든 고유 티커 수집
+    # 1. 모든 고유 티커 수집 및 시세 조회용 심볼 정규화
     all_tickers = []
+    orig_to_query = {}
     for acc_name, acc_info in accounts.items():
         for h in acc_info.get("holdings", []):
-            tk = h.get("ticker", "").strip()
-            if tk and tk not in all_tickers:
+            tk = str(h.get("ticker", "")).strip()
+            if not tk or tk.upper() in _NON_MARKET_TICKERS:
+                continue
+            if tk not in orig_to_query:
                 all_tickers.append(tk)
+                orig_to_query[tk] = normalize_portfolio_ticker(tk)
 
-    # 2. 실시간 시세 및 지표 패칭
+    # 2. 실시간 시세 및 지표 패칭 (일괄 yf.download -> 개별 yf.Ticker/.KQ -> 네이버 금융 KRX 백업)
     price_map = {}
     tech_map = {}
-    if all_tickers:
+    unique_query_tickers = list(dict.fromkeys(orig_to_query.values()))
+    if unique_query_tickers:
+        raw_data = pd.DataFrame()
         try:
-            raw_data = yf.download(all_tickers, period="1y", group_by='ticker', threads=True, progress=False)
-            for tk in all_tickers:
-                try:
-                    df = extract_single_stock_df(raw_data, tk)
-                    if not df.empty and len(df) >= 20:
-                        close_s = df['Close'].dropna()
-                        curr_p = float(close_s.iloc[-1])
-                        ma20 = float(close_s.rolling(20, min_periods=5).mean().iloc[-1])
-                        ma50 = float(close_s.rolling(50, min_periods=10).mean().iloc[-1])
-                        ma200 = float(close_s.rolling(200, min_periods=20).mean().iloc[-1]) if len(close_s) >= 200 else ma50
-
-                        price_map[tk] = curr_p
-                        tech_map[tk] = {
-                            'curr': curr_p,
-                            'ma20': ma20,
-                            'ma50': ma50,
-                            'ma200': ma200,
-                            'above_ma20': curr_p >= ma20,
-                            'above_ma50': curr_p >= ma50,
-                            'above_ma200': curr_p >= ma200,
-                            'disp_20': ((curr_p - ma20) / ma20) * 100 if ma20 > 0 else 0.0
-                        }
-                    else:
-                        price_map[tk] = 0.0
-                        tech_map[tk] = {}
-                except Exception:
-                    price_map[tk] = 0.0
-                    tech_map[tk] = {}
+            raw_data = yf.download(unique_query_tickers, period="1y", group_by='ticker', threads=True, progress=False)
         except Exception:
-            for tk in all_tickers:
-                price_map[tk] = 0.0
-                tech_map[tk] = {}
+            raw_data = pd.DataFrame()
+
+        for orig_tk in all_tickers:
+            query_tk = orig_to_query[orig_tk]
+            bare_tk = _strip_krx_suffix(query_tk)
+            is_krx = bool(_KRX_CODE_RE.match(bare_tk))
+
+            close_s = pd.Series(dtype=float)
+            try:
+                if not raw_data.empty:
+                    df = extract_single_stock_df(raw_data, query_tk)
+                    if not df.empty and 'Close' in df.columns and not isinstance(df['Close'], pd.DataFrame):
+                        close_s = df['Close'].dropna()
+            except Exception:
+                close_s = pd.Series(dtype=float)
+
+            # 일괄 다운로드에서 누락되었거나(<1일) 실패한 경우 개별 티커 및 .KS/.KQ 교차 조회
+            if close_s.empty:
+                candidates = [query_tk]
+                if query_tk.endswith(".KS"):
+                    candidates.append(f"{bare_tk}.KQ")
+                elif query_tk.endswith(".KQ"):
+                    candidates.append(f"{bare_tk}.KS")
+
+                for cand in candidates:
+                    try:
+                        tk_obj = yf.Ticker(cand)
+                        hist_df = tk_obj.history(period="1y")
+                        if not hist_df.empty and 'Close' in hist_df.columns:
+                            cand_s = hist_df['Close'].dropna()
+                            if not cand_s.empty:
+                                close_s = cand_s
+                                break
+                        last_p = getattr(tk_obj.fast_info, 'last_price', None)
+                        if last_p and float(last_p) > 0:
+                            close_s = pd.Series([float(last_p)])
+                            break
+                    except Exception:
+                        continue
+
+            # 국내(KRX) 종목 중 야후 파이낸스 데이터가 없거나 희소한(<5일, 예: 신규/커버드콜 ETF) 경우 네이버 금융 실시간 시세 보강
+            override_p = 0.0
+            if is_krx and len(close_s) < 5:
+                override_p = _fetch_krx_price_naver(bare_tk)
+
+            curr_p, t_metrics = _build_tech_metrics(close_s, override_price=override_p)
+            price_map[orig_tk] = curr_p
+            tech_map[orig_tk] = t_metrics
 
     # 3. 계좌별 평가 및 Dual-Track 건강검진
     evaluated_accounts = {}
-    total_net_worth = 0.0
     total_net_worth = 0.0
     total_cost_basis = 0.0
     total_cash_krw = 0.0
@@ -909,7 +1006,8 @@ def parse_pasted_csv_text(csv_text: str) -> dict:
 
             # 주식/ETF 행
             try:
-                tk = parts[2].strip() if len(parts) > 2 and parts[2] else ""
+                tk_raw = parts[2].strip() if len(parts) > 2 and parts[2] else ""
+                tk = normalize_portfolio_ticker(tk_raw)
                 curr_p = float(re.sub(r'[^\d.]', '', parts[3])) if len(parts) > 3 and parts[3] else 0.0
                 shares = float(re.sub(r'[^\d.]', '', parts[4])) if len(parts) > 4 and parts[4] else 0.0
 
@@ -917,7 +1015,8 @@ def parse_pasted_csv_text(csv_text: str) -> dict:
                     # 기존 종목 업데이트 또는 추가
                     found = False
                     for h in accounts[current_account].get("holdings", []):
-                        if h.get("ticker") == tk:
+                        if normalize_portfolio_ticker(h.get("ticker", "")) == tk:
+                            h["ticker"] = tk
                             h["shares"] = shares
                             found = True
                             break

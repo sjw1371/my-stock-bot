@@ -10,6 +10,7 @@ data_fetch.py
 import sys
 import io
 import os
+import re
 import json
 import urllib.request
 import concurrent.futures
@@ -307,10 +308,18 @@ HTTP_HEADERS = {
 
 def clean_ticker(ticker: str, select_mode: str = "") -> str:
     """
-    국장/미장 티커 형식 자동 정규화 (.KS / .KQ 명확 지정)
+    국장/미장 티커 형식 자동 정규화 (.KS / .KQ 명확 지정 및 기존 접미사 보존)
     """
-    ticker_str = str(ticker).strip()
-    if ticker_str.isdigit() and len(ticker_str) == 6:
+    ticker_str = str(ticker).strip().upper()
+    if not ticker_str:
+        return ""
+
+    # 이미 거래소 접미사(.KS, .KQ)가 붙어있으면 그대로 유지
+    if ticker_str.endswith(".KS") or ticker_str.endswith(".KQ"):
+        return ticker_str
+
+    # 한국거래소(KRX) 6자리 숫자 또는 영숫자 종목코드 (예: 475720, 476760, 0053L0, 0035T0)
+    if re.fullmatch(r'\d[0-9A-Z]{5}', ticker_str):
         # 1. KOSPI_EXACT_SET에 있는 경우 명확히 .KS
         if ticker_str in KOSPI_EXACT_SET:
             return f"{ticker_str}.KS"
@@ -479,7 +488,7 @@ def extract_single_stock_df(raw_data: pd.DataFrame, search_ticker: str) -> pd.Da
                 elif len(raw_data.columns.levels[1]) == 1:
                     df = raw_data.droplevel(1, axis=1).copy()
                 else:
-                    df = raw_data.copy()
+                    return pd.DataFrame()
     else:
         df = raw_data.copy()
 

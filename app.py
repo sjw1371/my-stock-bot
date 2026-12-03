@@ -65,7 +65,8 @@ from portfolio_manager import (
     get_holding_factor_map,
     update_holding_asset_category,
     get_tax_leakage_diagnosis,
-    generate_quant_pb_audit_report
+    generate_quant_pb_audit_report,
+    normalize_portfolio_ticker
 )
 import importlib
 import ai_advisor
@@ -731,11 +732,13 @@ with tab_my_account:
                             target_acc_info["net_deposit"] = new_net_deposit
                             target_acc_info["cash_krw"] = new_cash_krw
                             target_acc_info["cash_usd"] = new_cash_usd
-                            # 표시용 임시 컬럼 curr_weight_pct, total_weight_pct 제거 후 저장
+                            # 표시용 임시 컬럼 curr_weight_pct, total_weight_pct 제거 및 티커 표준화 후 저장
                             clean_holdings = []
                             for rec in edited_h_df.to_dict(orient="records"):
                                 rec.pop("curr_weight_pct", None)
                                 rec.pop("total_weight_pct", None)
+                                if rec.get("ticker"):
+                                    rec["ticker"] = normalize_portfolio_ticker(rec["ticker"])
                                 clean_holdings.append(rec)
                             target_acc_info["holdings"] = clean_holdings
                             raw_p_data["accounts"][acc_name] = target_acc_info
