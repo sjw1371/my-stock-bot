@@ -31,9 +31,11 @@ from data_fetch import (
     fetch_all_stock_history_batch,
     fetch_stock_history,
     fetch_fundamental_data,
+    fetch_fundamentals_map,
     get_stock_name,
     extract_single_stock_df,
     NAME_DICT,
+    KOSDAQ_EXACT_SET,
     clean_ticker,
     safe_print
 )
@@ -41,7 +43,9 @@ from strategy import (
     evaluate_macro,
     evaluate_trend_and_sepa,
     evaluate_fundamentals,
-    calculate_portfolio_allocation
+    calculate_portfolio_allocation,
+    is_krx_ticker,
+    parse_strategy_thresholds
 )
 from backtest import (
     run_single_stock_backtest,
@@ -196,25 +200,59 @@ def run_quant_analysis(select_mode, raw_input_tickers, strategy_mode, capital, e
     tickers = fetch_universe_tickers(select_mode, raw_input_tickers)
     macro_data = fetch_macro_data()
     market_score, market_status, vix, detail_logs, indices_summary = evaluate_macro(macro_data)
-    bm_close = fetch_benchmark_close()
+    bm_us = fetch_benchmark_close()
+    idx_map = macro_data.get('indices', {})
+    bm_kospi_df = idx_map.get('KOSPI', pd.DataFrame())
+    bm_kosdaq_df = idx_map.get('KOSDAQ', pd.DataFrame())
+    bm_kospi = bm_kospi_df['Close'].dropna() if (bm_kospi_df is not None and not bm_kospi_df.empty and 'Close' in bm_kospi_df) else bm_us
+    bm_kosdaq = bm_kosdaq_df['Close'].dropna() if (bm_kosdaq_df is not None and not bm_kosdaq_df.empty and 'Close' in bm_kosdaq_df) else bm_kospi
+
     stock_dfs = fetch_all_stock_history_batch(tickers, select_mode=select_mode, period='1y')
 
     pipeline_records = []
     for ticker in tickers:
         df = stock_dfs.get(ticker, pd.DataFrame())
-        sepa_res = evaluate_trend_and_sepa(ticker, df, bm_close)
+        if is_krx_ticker(ticker):
+            bare_tk = str(ticker).strip().upper().replace(".KS", "").replace(".KQ", "")
+            bm_for_tk = bm_kosdaq if (bare_tk in KOSDAQ_EXACT_SET or str(ticker).upper().endswith(".KQ")) else bm_kospi
+            if bm_for_tk is None or len(bm_for_tk) < 30:
+                bm_for_tk = bm_us
+        else:
+            bm_for_tk = bm_us
+        sepa_res = evaluate_trend_and_sepa(ticker, df, bm_for_tk, strategy_mode=strategy_mode)
         pipeline_records.append(sepa_res)
 
     pipeline_df = pd.DataFrame(pipeline_records)
 
+    # 상위 기술적 후보군(전체 45개 이하 전수 / 초과 시 상위 50개)만 병렬 실시간 펀더멘탈 고속 조회
+    all_pipe_tickers = pipeline_df['티커'].tolist()
+    if len(all_pipe_tickers) <= 45:
+        cand_tickers = all_pipe_tickers
+    else:
+        rank_df = pipeline_df.copy()
+        rank_df['_above_ma20'] = rank_df['현재가'] >= rank_df['MA20']
+        rank_df['_above_ma60'] = rank_df['현재가'] >= rank_df['MA60']
+        rank_df['_abs_disp'] = rank_df['피벗거리(%)'].abs()
+        rank_df = rank_df.sort_values(
+            by=['템플릿_PASS여부', 'VCP패턴', '_above_ma20', '_above_ma60', '템플릿_통과수', '_abs_disp'],
+            ascending=[False, False, False, False, False, True]
+        )
+        cand_tickers = rank_df['티커'].head(50).tolist()
+
+    live_fund_map = fetch_fundamentals_map(cand_tickers, select_mode=select_mode, max_workers=12)
+
     fund_records = []
-    for ticker in pipeline_df['티커']:
-        f_data = fetch_fundamental_data(ticker, select_mode=select_mode)
+    for ticker in all_pipe_tickers:
+        f_data = live_fund_map.get(ticker) or fetch_fundamental_data(ticker, select_mode=select_mode, fetch_live=False)
         e_fund = evaluate_fundamentals(f_data)
         fund_records.append(e_fund)
 
     fund_df = pd.DataFrame(fund_records)
-    pipeline_df = pd.merge(pipeline_df, fund_df[['티커', '종목명', '섹터', 'ROE(%)', '이익성장(%)', '등급']], on='티커')
+    pipeline_df = pd.merge(
+        pipeline_df,
+        fund_df[['티커', '종목명', '섹터', 'ROE(%)', '이익성장(%)', '등급', '실제조회']],
+        on='티커'
+    )
 
     # 종목명이 누락되었거나 티커와 동일한 경우를 위한 최종 안전 보정 (100% 한글/정식명 보장)
     if '종목명' in pipeline_df.columns:
@@ -231,7 +269,32 @@ def run_quant_analysis(select_mode, raw_input_tickers, strategy_mode, capital, e
         exchange_rate=exchange_rate
     )
 
+    # 최종 추천 종목 중 펀더멘탈 미조회 종목이 남아있다면 보완 조회 후 최종 재정렬
+    if final_df is not None and not final_df.empty and '실제조회' in final_df.columns:
+        missing_tks = final_df.loc[final_df['실제조회'] == False, '티커'].tolist()
+        if missing_tks:
+            extra_map = fetch_fundamentals_map(missing_tks, select_mode=select_mode, max_workers=10)
+            for tk, f_data in extra_map.items():
+                e_fund = evaluate_fundamentals(f_data)
+                mask = pipeline_df['티커'] == tk
+                for col in ['섹터', 'ROE(%)', '이익성장(%)', '등급', '실제조회']:
+                    pipeline_df.loc[mask, col] = e_fund[col]
+                if pd.notna(e_fund.get('종목명')) and str(e_fund['종목명']).strip() != str(tk).strip():
+                    cur_nm = pipeline_df.loc[mask, '종목명'].iloc[0]
+                    if pd.isna(cur_nm) or str(cur_nm).strip() == str(tk).strip():
+                        pipeline_df.loc[mask, '종목명'] = e_fund['종목명']
+            final_df = calculate_portfolio_allocation(
+                pipeline_df=pipeline_df,
+                market_status=market_status,
+                strategy_mode=strategy_mode,
+                capital=capital,
+                exchange_rate=exchange_rate
+            )
+
     return {
+        'select_mode': select_mode,
+        'raw_input_tickers': raw_input_tickers,
+        'strategy_mode': strategy_mode,
         'tickers': tickers,
         'market_score': market_score,
         'market_status': market_status,
@@ -1375,6 +1438,13 @@ with tab_scanner:
     results = st.session_state.get('results')
 
     if results:
+        if (
+            results.get('select_mode') != select_mode
+            or results.get('strategy_mode') != strategy_mode
+            or (select_mode == "6. 직접입력" and results.get('raw_input_tickers') != raw_input_tickers)
+        ):
+            st.warning("⚠️ 사이드바의 시장 또는 매수 타점 전략 설정이 변경되었습니다. 좌측 **[🚀 실시간 시장 퀀트 스캔 가동]** 버튼을 눌러 최신 설정으로 스캔을 갱신하세요.")
+
         macro_meta = results['indices_summary'].get('meta', {})
         us_sc = macro_meta.get('us_score', 2.0)
         kr_sc = macro_meta.get('kr_score', 2.0)
@@ -1522,7 +1592,9 @@ with tab_scanner:
             )
 
         st.markdown("---")
-        st.subheader(f"🏆 AI 퀀트 추천 포트폴리오 [선택 시장: {select_mode} | 매수 전략: {strategy_mode}]")
+        active_mode_label = results.get('select_mode', select_mode)
+        active_strat_label = results.get('strategy_mode', strategy_mode)
+        st.subheader(f"🏆 AI 퀀트 추천 포트폴리오 [선택 시장: {active_mode_label} | 매수 전략: {active_strat_label}]")
 
         final_df = results['final_df']
 
@@ -1558,15 +1630,30 @@ with tab_scanner:
             st.markdown("---")
             st.subheader("🔍 개별 종목 심층 캔들스틱 & 미너비니 지표 뷰어")
 
+            ticker_opts = final_df['티커'].tolist()
             selected_ticker = st.selectbox(
                 "분석할 종목을 선택하세요",
-                options=final_df['티커'].tolist(),
+                options=ticker_opts,
+                key="scanner_selected_ticker",
                 format_func=lambda x: f"{x} - {final_df[final_df['티커']==x]['종목명'].iloc[0]}"
             )
 
-            if selected_ticker:
-                stock_row = final_df[final_df['티커'] == selected_ticker].iloc[0]
+            if selected_ticker and selected_ticker in final_df['티커'].values:
+                stock_row = final_df[final_df['티커'] == selected_ticker].iloc[0].copy()
                 df_stock = results['stock_dfs'].get(selected_ticker)
+
+                # 만약 미조회 종목이 선택된 경우 즉시 실시간 펀더멘탈 보완 조회
+                if not bool(stock_row.get('실제조회', True)):
+                    _live_f = evaluate_fundamentals(fetch_fundamental_data(selected_ticker, select_mode=active_mode_label, fetch_live=True))
+                    for _k in ['섹터', 'ROE(%)', '이익성장(%)', '등급', '실제조회']:
+                        stock_row[_k] = _live_f[_k]
+
+                roe_disp = f"{float(stock_row['ROE(%)']):.1f}%" if pd.notna(stock_row.get('ROE(%)')) else "N/A"
+                gr_disp = f"{float(stock_row['이익성장(%)']):+.1f}%" if pd.notna(stock_row.get('이익성장(%)')) else "N/A"
+                grade_disp = stock_row.get('재무등급', stock_row.get('등급', '⚪ N/A'))
+                sector_disp = stock_row.get('섹터', 'Other')
+                if not sector_disp or sector_disp == '미조회':
+                    sector_disp = 'Other'
 
                 # --------------------------------------------------------------
                 # 1. 🌟 상단 미너비니 전략 진단 & 매매 포지션 가이드 배너
@@ -1577,7 +1664,7 @@ with tab_scanner:
                     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;">
                         <div>
                             <span style="font-size: 1.25rem; font-weight: 700; color: #1E293B;">{stock_row['종목명']}</span>
-                            <span style="color: #64748B; font-size: 0.95rem; margin-left: 8px;">({selected_ticker}) · {stock_row.get('섹터', 'Technology')}</span>
+                            <span style="color: #64748B; font-size: 0.95rem; margin-left: 8px;">({selected_ticker}) · {sector_disp}</span>
                         </div>
                         <div>
                             <span style="background: #EFF6FF; color: #2563EB; font-weight: 700; font-size: 0.9rem; padding: 4px 10px; border-radius: 6px; margin-right: 8px;">{stock_row.get('현재_단계', '2단계')}</span>
@@ -1587,7 +1674,7 @@ with tab_scanner:
                     <div style="margin-top: 8px; font-size: 0.92rem; color: #334155;">
                         💡 <b>전략 행동 제언</b>: <span style="color: #2563EB; font-weight: 700;">{stock_row.get('전략제언', '보유')}</span> &nbsp;|&nbsp; 
                         <b>권장 비중</b>: <b>{stock_row.get('최종비중(%)', '4.0%')}</b> ({stock_row.get('매수수량', '0주')}) &nbsp;|&nbsp;
-                        <b>재무 등급</b>: <b>{stock_row.get('재무등급', stock_row.get('등급', '🟢 Pass'))}</b> (ROE: {stock_row.get('ROE(%)', 12.0)}%, 이익성장: {stock_row.get('이익성장(%)', 10.0)}%)
+                        <b>재무 등급</b>: <b>{grade_disp}</b> (ROE: {roe_disp}, 이익성장: {gr_disp})
                     </div>
                 </div>
                 """, unsafe_allow_html=True)
@@ -1596,44 +1683,58 @@ with tab_scanner:
                 # 2. 📊 미너비니 4대 핵심 퀀트 지표 메트릭 카드
                 # --------------------------------------------------------------
                 v1, v2, v3, v4 = st.columns(4)
+                min_vol_thr, max_piv_thr = parse_strategy_thresholds(active_strat_label)
                 
-                disp_val = stock_row.get('피벗거리(%)', 0.0)
-                pivot_dist = stock_row.get('피벗돌파율(%)', 0.0)
+                disp_val = float(stock_row.get('피벗거리(%)', 0.0))
+                pivot_dist = float(stock_row.get('피벗돌파율(%)', 0.0))
                 with v1:
                     st.metric(
-                        label="🎯 피벗/20일선 이격도",
+                        label="🎯 20일선 이격도",
                         value=f"{disp_val:+.1f}%",
-                        delta=f"피벗 돌파율: {pivot_dist:+.1f}% (적정 < 5%)",
-                        delta_color="normal" if 0 <= disp_val <= 3.5 else "inverse"
+                        delta=f"{pivot_dist:+.1f}% 피벗 대비 (기준 < {max_piv_thr:.0f}%)",
+                        delta_color="normal" if (-2.0 <= pivot_dist <= max_piv_thr) else "inverse"
                     )
                 
-                vol_r = stock_row.get('거래량배수', 1.0)
-                is_dry = stock_row.get('거래량고갈', False)
+                vol_r = float(stock_row.get('거래량배수', 1.0))
+                is_dry = bool(stock_row.get('거래량고갈', False))
                 with v2:
                     st.metric(
                         label="🔊 거래량 파워 (Vol Ratio)",
                         value=f"{vol_r:.2f}배",
-                        delta="거래량 마른 눌림목" if is_dry else ("거래량 급증 돌파" if vol_r >= 1.3 else "평균 거래량"),
-                        delta_color="normal" if (is_dry or vol_r >= 1.3) else "off"
+                        delta="거래량 마른 눌림목" if is_dry else (f"거래량 급증 돌파 (≥{min_vol_thr:.1f}배)" if vol_r >= min_vol_thr else "평균 거래량"),
+                        delta_color="normal" if (is_dry or vol_r >= min_vol_thr) else "off"
                     )
 
-                is_vcp = stock_row.get('VCP수축', False)
-                is_pivot = stock_row.get('피벗초입돌파', False)
+                is_vcp = bool(stock_row.get('VCP수축', False))
+                is_pivot = bool(stock_row.get('피벗초입돌파', False))
+                is_pullback = bool(stock_row.get('눌림목지지', False))
                 with v3:
-                    vcp_status = "💎 VCP 수축 완성" if is_vcp else ("🔥 피벗 초입 돌파" if is_pivot else "수축 진행 중")
+                    if is_pivot:
+                        vcp_status = "🔥 피벗 초입 돌파"
+                    elif is_vcp and is_dry:
+                        vcp_status = "💎 VCP 수축 완성"
+                    elif is_vcp:
+                        vcp_status = "⚡ 변동성 수축 중"
+                    elif is_pullback:
+                        vcp_status = "💎 20일선 눌림목"
+                    else:
+                        vcp_status = "추세 진행 중"
                     st.metric(
                         label="⚡ VCP 변동성 수축",
                         value=vcp_status,
                         delta=f"트렌드: {stock_row.get('트렌드_템플릿', 'PASS')}"
                     )
 
-                stop_price = stock_row.get('손절라인', float(stock_row.get('현재가', 100.0)) * 0.93)
-                stop_str = f"{int(stop_price):,}원" if str(selected_ticker).isdigit() else f"${stop_price:,.2f}"
+                curr_px = float(stock_row.get('현재가', 100.0))
+                is_pilot_stage = "차기 10배" in str(stock_row.get('현재_단계', ''))
+                stop_label = "🛡️ 파일럿 정찰 손절선 (-3%)" if is_pilot_stage else "🛡️ 안전 버퍼 손절선 (-7%)"
+                stop_price = curr_px * 0.97 if is_pilot_stage else float(stock_row.get('손절라인', curr_px * 0.93))
+                stop_str = f"{int(stop_price):,}원" if is_krx_ticker(selected_ticker) else f"${stop_price:,.2f}"
                 with v4:
                     win_pct = int(stock_row.get('승률', 0.45) * 100)
                     payoff = stock_row.get('손익비', 1.2)
                     st.metric(
-                        label="🛡️ 안전 버퍼 손절선 (-7%)",
+                        label=stop_label,
                         value=stop_str,
                         delta=f"승률 {win_pct}% (손익비 {payoff:.1f})",
                         delta_color="inverse"
@@ -1663,10 +1764,11 @@ with tab_scanner:
                     - {'🟢' if c4 else '🔴'} **4. 50일선 > 150/200일선**: {'단중기 정배열 (에너지 집중)' if c4 else '이평선 역배열'}
                     """)
                 with c_c2:
+                    bm_label = "KOSPI/KOSDAQ" if is_krx_ticker(selected_ticker) else "S&P500"
                     st.markdown(f"""
                     - {'🟢' if c5 else '🔴'} **5. 52주 신저가 대비 반등**: {'+25% 이상 강한 회복 (바닥 탈출)' if c5 else '바닥권 횡보'}
                     - {'🟢' if c6 else '🔴'} **6. 52주 신고가 근접도**: {'신고가 대비 -25% 이내 위치' if c6 else '고점 대비 과도한 낙폭'}
-                    - {'🟢' if c7 else '🔴'} **7. 벤치마크 상대강도(RS)**: {'S&P500 대비 6주간 RS 우상향' if c7 else '시장 대비 상대적 약세'}
+                    - {'🟢' if c7 else '🔴'} **7. 벤치마크 상대강도(RS)**: {f'{bm_label} 대비 6주간 RS 우상향' if c7 else f'{bm_label} 대비 상대적 약세'}
                     - {'🟢' if c8 else '🔴'} **8. 50일선 지지 여부**: {'주가 > 50일선 (단기 추세 건전)' if c8 else '50일선 하회'}
                     """)
 
@@ -1707,14 +1809,14 @@ with tab_scanner:
                         df_stock_calc = df_stock.copy()
                         df_stock_calc['MA20'] = df_stock_calc['Close'].rolling(20, min_periods=5).mean()
                         df_stock_calc['MA50'] = df_stock_calc['Close'].rolling(50, min_periods=10).mean()
-                        df_stock_calc['MA150'] = df_stock_calc['Close'].rolling(150, min_periods=20).mean() if len(df_stock_calc) >= 150 else None
-                        df_stock_calc['MA200'] = df_stock_calc['Close'].rolling(200, min_periods=30).mean() if len(df_stock_calc) >= 200 else None
 
                         fig.add_trace(go.Scatter(x=df_stock_calc.index, y=df_stock_calc['MA20'], line=dict(color='#F59E0B', width=1.5), name='MA20 (단기)'), row=1, col=1)
                         fig.add_trace(go.Scatter(x=df_stock_calc.index, y=df_stock_calc['MA50'], line=dict(color='#3B82F6', width=1.5), name='MA50 (중기)'), row=1, col=1)
-                        if 'MA150' in df_stock_calc and df_stock_calc['MA150'] is not None:
+                        if len(df_stock_calc) >= 150:
+                            df_stock_calc['MA150'] = df_stock_calc['Close'].rolling(150, min_periods=20).mean()
                             fig.add_trace(go.Scatter(x=df_stock_calc.index, y=df_stock_calc['MA150'], line=dict(color='#8B5CF6', width=1.5), name='MA150 (장기)'), row=1, col=1)
-                        if 'MA200' in df_stock_calc and df_stock_calc['MA200'] is not None:
+                        if len(df_stock_calc) >= 200:
+                            df_stock_calc['MA200'] = df_stock_calc['Close'].rolling(200, min_periods=30).mean()
                             fig.add_trace(go.Scatter(x=df_stock_calc.index, y=df_stock_calc['MA200'], line=dict(color='#EF4444', width=2), name='MA200 (추세 기준선)'), row=1, col=1)
 
                         vol_col = 'Volume' if 'Volume' in df_stock.columns else None

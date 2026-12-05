@@ -7,8 +7,47 @@ strategy.py
 - Stage 4-5: 자산 배분 및 퀀트 랭킹 엔진 (원전 완벽 구현 실전형 모델)
 """
 
+import re
 import pandas as pd
 import numpy as np
+
+_KRX_TICKER_RE = re.compile(r'^\d[0-9A-Z]{5}$')
+
+
+def is_krx_ticker(ticker: str) -> bool:
+    """국내 상장 종목(6자리 숫자/영숫자 또는 .KS/.KQ) 판별"""
+    tk = str(ticker or "").strip().upper()
+    return tk.endswith(".KS") or tk.endswith(".KQ") or bool(_KRX_TICKER_RE.match(tk))
+
+
+def parse_strategy_thresholds(strategy_mode: str = "") -> tuple:
+    """
+    사이드바 매수 타점 전략 옵션에서 거래량 배수 하한 및 피벗 허용 이격도 상한 파싱
+    - 기존 (엄격 모드 - 150% & 5%): (1.50, 5.0)
+    - 옵션 A (거래량 완화 - 120%): (1.20, 5.0)
+    - 옵션 B (이격도 완화 - 7%): (1.50, 7.0)
+    - 옵션 C (복합 완화 - 120% & 7%): (1.20, 7.0)
+    """
+    mode = str(strategy_mode or "")
+    min_vol_ratio = 1.20 if ("120%" in mode or "옵션 A" in mode or "옵션 C" in mode) else 1.50
+    max_pivot_pct = 7.0 if ("7%" in mode or "옵션 B" in mode or "옵션 C" in mode) else 5.0
+    return min_vol_ratio, max_pivot_pct
+
+
+def _grade_rank(grade: str) -> int:
+    """재무 등급 정렬용 우선순위 (낮을수록 우수)"""
+    g = str(grade or "")
+    if "A+" in g:
+        return 0
+    if "A" in g:
+        return 1
+    if "B+" in g or "Pass" in g:
+        return 2
+    if "B" in g:
+        return 3
+    if "N/A" in g:
+        return 4
+    return 5
 
 
 def evaluate_macro(macro_data: dict) -> tuple:
@@ -136,7 +175,12 @@ def evaluate_macro(macro_data: dict) -> tuple:
     return weighted_score, market_status, vix, detail_logs, indices_summary
 
 
-def evaluate_trend_and_sepa(ticker: str, df: pd.DataFrame, bm_close: pd.Series = None) -> dict:
+def evaluate_trend_and_sepa(
+    ticker: str,
+    df: pd.DataFrame,
+    bm_close: pd.Series = None,
+    strategy_mode: str = "기존 (엄격 모드 - 150% & 5%)"
+) -> dict:
     """
     Stage 1-2 SEPA 트렌드 템플릿 8대 조건 필수 검증 & 정밀 VCP + 추격 매수 차단 캡 + 눌림목 지지
     """
@@ -178,21 +222,26 @@ def evaluate_trend_and_sepa(ticker: str, df: pd.DataFrame, bm_close: pd.Series =
         c6 = curr_price >= (high_52wk * 0.75)
 
         c7 = True
-        if bm_close is not None and len(bm_close) >= len(df):
+        if bm_close is not None and len(bm_close) >= 30:
             try:
-                bm_aligned = bm_close.reindex(df.index).ffill()
-                rs_series = (df['Close'] / bm_aligned).dropna()
-                rs_curr = rs_series.iloc[-1]
-                rs_6wk_ago = rs_series.iloc[-30] if len(rs_series) >= 30 else rs_curr
-                # ★ 개선: RS 방향성 + 절대 아웃퍼폼 직접 비교 (단순 방향성만 보면 오류)
-                # 예: 종목 +10%, S&P500 +15% → RS 하락 중 → 단순 방향성은 잘못 PASS될 수 있음
-                rs_rising = bool(rs_curr > rs_6wk_ago)
-                # 6주(30일) 절대 수익률 직접 비교
-                stock_30d_ret = float(df['Close'].iloc[-1]) / float(df['Close'].iloc[-30]) - 1 if len(df) >= 30 else 0.0
-                bm_30d_ret = float(bm_aligned.iloc[-1]) / float(bm_aligned.iloc[-30]) - 1 if len(bm_aligned) >= 30 else 0.0
-                outperform = bool(stock_30d_ret > bm_30d_ret)
-                # 둘 중 하나라도 충족하면 Pass (너무 엄격하면 종목 과소 필터링)
-                c7 = bool(rs_rising or outperform)
+                # 타임존 차이(Asia/Seoul vs America/New_York) 방지를 위해 날짜 기준 정규화
+                df_close_norm = df['Close'].dropna().copy()
+                bm_norm = bm_close.dropna().copy()
+                df_close_norm.index = pd.to_datetime(df_close_norm.index).tz_localize(None).normalize()
+                bm_norm.index = pd.to_datetime(bm_norm.index).tz_localize(None).normalize()
+                df_close_norm = df_close_norm[~df_close_norm.index.duplicated(keep='last')]
+                bm_norm = bm_norm[~bm_norm.index.duplicated(keep='last')]
+
+                bm_aligned = bm_norm.reindex(df_close_norm.index).ffill().bfill()
+                rs_series = (df_close_norm / bm_aligned).dropna()
+                if len(rs_series) >= 30:
+                    rs_curr = float(rs_series.iloc[-1])
+                    rs_6wk_ago = float(rs_series.iloc[-30])
+                    rs_rising = bool(rs_curr > rs_6wk_ago)
+                    stock_30d_ret = float(df_close_norm.iloc[-1]) / float(df_close_norm.iloc[-30]) - 1
+                    bm_30d_ret = float(bm_aligned.iloc[-1]) / float(bm_aligned.iloc[-30]) - 1
+                    outperform = bool(stock_30d_ret > bm_30d_ret)
+                    c7 = bool(rs_rising or outperform)
             except Exception:
                 c7 = True
 
@@ -237,10 +286,11 @@ def evaluate_trend_and_sepa(ticker: str, df: pd.DataFrame, bm_close: pd.Series =
         pivot_60d_high = float(np.max(highs[max(0, n - 60):n])) if n >= 20 else curr_price
         is_valid_pivot_zone = bool(pivot_price >= pivot_60d_high * 0.85)
 
-        # 피벗 상방 돌파 (피벗 돌파 직후 +0% ~ +2.5% 이내의 이상적 초입 타점)
+        # 피벗 상방 돌파 (선택된 전략 모드의 거래량 배수 & 피벗 이격도 캡 반영)
+        min_vol_ratio, max_pivot_pct = parse_strategy_thresholds(strategy_mode)
         pivot_dist_pct = ((curr_price - pivot_price) / pivot_price) * 100 if pivot_price > 0 else 0.0
-        is_ideal_pivot_entry = bool(is_valid_pivot_zone and (0.0 <= pivot_dist_pct <= 2.5) and (vol_ratio >= 1.20))
-        is_over_chased = bool(pivot_dist_pct > 3.0)  # +3% 이상 이미 뜬 상투는 추격 매수 차단
+        is_ideal_pivot_entry = bool(is_valid_pivot_zone and (0.0 <= pivot_dist_pct <= max_pivot_pct) and (vol_ratio >= min_vol_ratio))
+        is_over_chased = bool(pivot_dist_pct > max_pivot_pct)  # 기준 초과 상투는 추격 매수 차단
 
         # 4) 20일선 거래량 마른 눌림목 지지 타점 (First Pullback to 20MA)
         disp_20 = ((curr_price - ma20_curr) / ma20_curr) * 100 if ma20_curr > 0 else 0.0
@@ -285,6 +335,7 @@ def evaluate_trend_and_sepa(ticker: str, df: pd.DataFrame, bm_close: pd.Series =
             'VCP수축': is_vcp_contraction,
             '거래량고갈': is_dry_up,
             '피벗초입돌파': is_ideal_pivot_entry,
+            '피벗유효여부': is_valid_pivot_zone,
             '눌림목지지': is_pullback_entry,
             '단기과열여부': is_over_chased,
             'VCP패턴': (is_vcp_contraction and is_dry_up) or is_ideal_pivot_entry or is_pullback_entry,
@@ -310,7 +361,7 @@ def get_fallback_data(ticker: str) -> dict:
     return {
         '티커': ticker, '현재가': price, '피벗거리(%)': -2.1, '피벗기준가': round(float(price * 1.02), 2), '피벗돌파율(%)': 0.0, '승률': 0.45, '손익비': 1.1,
         '켈리비중': 0.04, 'ATR': price * 0.025, '거래량배수': 1.0, 'VCP수축': False,
-        '거래량고갈': False, '피벗초입돌파': False, '눌림목지지': False, '단기과열여부': False, 'VCP패턴': False,
+        '거래량고갈': False, '피벗초입돌파': False, '피벗유효여부': False, '눌림목지지': False, '단기과열여부': False, 'VCP패턴': False,
         'MA20': price * 1.03, 'MA50': price * 1.04, 'MA150': price * 1.05, 'MA200': price * 1.06,
         'MA60': price * 1.06, '52주신고가': price * 1.2, '52주신저가': price * 0.7, '손절라인': price * 0.93,
         '트렌드_템플릿': "⚠️ 6/8", '템플릿_통과수': 6, '템플릿_PASS여부': False,
@@ -320,26 +371,55 @@ def get_fallback_data(ticker: str) -> dict:
 
 def evaluate_fundamentals(fund_info: dict) -> dict:
     """
-    Stage 3 펀더멘탈 필터링 (ROE > 0%, 이익성장률 > 0%)
+    Stage 3 펀더멘탈 정밀 등급 판정 (실제 ROE & 이익성장률 기반 다단계 등급)
     """
-    roe = fund_info.get('ROE', 0.12)
-    growth = fund_info.get('이익성장', 0.10)
+    roe = fund_info.get('ROE')
+    growth = fund_info.get('이익성장')
+    rev_growth = fund_info.get('매출성장')
+    fetched = bool(fund_info.get('실제조회', True))
 
-    is_roe_pass = roe is not None and not pd.isna(roe) and roe > 0
-    is_growth_pass = growth is not None and not pd.isna(growth) and growth > 0
+    roe_pct = round(float(roe) * 100, 1) if (roe is not None and not pd.isna(roe)) else None
+    growth_pct = round(float(growth) * 100, 1) if (growth is not None and not pd.isna(growth)) else None
+    rev_pct = round(float(rev_growth) * 100, 1) if (rev_growth is not None and not pd.isna(rev_growth)) else None
 
-    if is_roe_pass and is_growth_pass:
-        fund_grade = "🟢 Pass"
+    if not fetched or (roe_pct is None and growth_pct is None):
+        fund_grade = "⚪ N/A"
+    elif roe_pct is not None and growth_pct is not None:
+        if roe_pct >= 15.0 and growth_pct >= 15.0:
+            fund_grade = "🟢 A+ (최우수)"
+        elif roe_pct >= 10.0 and growth_pct >= 5.0:
+            fund_grade = "🟢 A (우량)"
+        elif roe_pct > 0.0 and growth_pct > 0.0:
+            fund_grade = "🔵 B+ (Pass)"
+        elif roe_pct > 0.0 or growth_pct > 0.0:
+            fund_grade = "🟡 B (혼조)"
+        else:
+            fund_grade = "🔴 Fail"
+    elif roe_pct is not None:
+        if roe_pct >= 15.0 and (rev_pct is None or rev_pct > 0.0):
+            fund_grade = "🟢 A (우량)"
+        elif roe_pct >= 5.0:
+            fund_grade = "🔵 B+ (Pass)"
+        elif roe_pct > 0.0:
+            fund_grade = "🟡 B (혼조)"
+        else:
+            fund_grade = "🔴 Fail"
     else:
-        fund_grade = "⚠️ Fail"
+        if growth_pct >= 15.0:
+            fund_grade = "🔵 B+ (Pass)"
+        elif growth_pct > 0.0:
+            fund_grade = "🟡 B (혼조)"
+        else:
+            fund_grade = "🔴 Fail"
 
     return {
         '티커': fund_info['티커'],
         '종목명': fund_info.get('종목명', fund_info['티커']),
-        '섹터': fund_info.get('섹터', 'Technology'),
-        'ROE(%)': round(float(roe) * 100, 1) if roe is not None and not pd.isna(roe) else 0.0,
-        '이익성장(%)': round(float(growth) * 100, 1) if growth is not None and not pd.isna(growth) else 0.0,
-        '등급': fund_grade
+        '섹터': fund_info.get('섹터', 'Other'),
+        'ROE(%)': roe_pct,
+        '이익성장(%)': growth_pct,
+        '등급': fund_grade,
+        '실제조회': fetched
     }
 
 
@@ -389,16 +469,20 @@ def calculate_portfolio_allocation(
     sort_priority = []
     assigned_weights = []
 
+    min_vol_ratio, max_pivot_pct = parse_strategy_thresholds(strategy_mode)
+
     for _, row in df.iterrows():
         curr = float(row['현재가']) if pd.notna(row['현재가']) else 100.0
         ma20 = float(row['MA20']) if pd.notna(row['MA20']) else curr
         ma60 = float(row['MA60']) if pd.notna(row['MA60']) else curr
         disp_20 = float(row['피벗거리(%)']) if pd.notna(row['피벗거리(%)']) else 0.0
+        pivot_dist = float(row.get('피벗돌파율(%)', 0.0)) if pd.notna(row.get('피벗돌파율(%)', 0.0)) else 0.0
         vol_ratio = float(row['거래량배수']) if pd.notna(row['거래량배수']) else 1.0
         is_template_pass = bool(row.get('템플릿_PASS여부', False))
-        is_pivot_entry = bool(row.get('피벗초입돌파', False))
+        is_valid_pivot = bool(row.get('피벗유효여부', row.get('피벗초입돌파', False)))
+        is_pivot_entry = bool(is_valid_pivot and (0.0 <= pivot_dist <= max_pivot_pct) and (vol_ratio >= min_vol_ratio))
         is_pullback = bool(row.get('눌림목지지', False))
-        is_over_chased = bool(row.get('단기과열여부', False))
+        is_over_chased = bool(pivot_dist > max_pivot_pct)
         is_vcp_ready = bool(row.get('VCP수축', False) and row.get('거래량고갈', False))
         grade = str(row.get('등급', ''))
 
@@ -488,9 +572,10 @@ def calculate_portfolio_allocation(
     df['우선순위'] = sort_priority
     df['최종비중'] = assigned_weights
 
-    # 정렬: 우선순위(1~99) ➔ 템플릿 통과 여부(PASS 우선) ➔ 피벗거리(오름차순)
+    # 정렬: 우선순위(1~99) ➔ 템플릿 통과 여부(PASS 우선) ➔ 재무 등급 ➔ 피벗거리(오름차순)
     df['템플릿_통과'] = df['트렌드_템플릿'].apply(lambda x: 0 if "✅" in str(x) else 1)
-    df = df.sort_values(by=['우선순위', '템플릿_통과', '피벗거리(%)'], ascending=[True, True, True])
+    df['재무_순위'] = df['등급'].apply(_grade_rank) if '등급' in df.columns else 4
+    df = df.sort_values(by=['우선순위', '템플릿_통과', '재무_순위', '피벗거리(%)'], ascending=[True, True, True, True])
 
     # 섹터 비중 상한(35%) 적용
     final_rows = []
@@ -518,7 +603,7 @@ def calculate_portfolio_allocation(
         w = float(row['최종비중']) if pd.notna(row['최종비중']) else 0.0
         allocated_capital = float(capital) * w
 
-        if tk.isdigit() and len(tk) == 6:
+        if is_krx_ticker(tk):
             cost_per_share = curr * 1.002
         else:
             cost_per_share = curr * float(exchange_rate) * 1.004
@@ -535,7 +620,7 @@ def calculate_portfolio_allocation(
     final_df['최종비중_숫자'] = (final_df['최종비중'].fillna(0.0) * 100).round(1)
     final_df['최종비중(%)'] = final_df['최종비중_숫자'].astype(str) + '%'
     final_df['현재가_표기'] = final_df.apply(
-        lambda r: f"{int(r['raw_현재가']):,}원" if str(r['티커']).isdigit() else f"${r['raw_현재가']:,.2f}", axis=1
+        lambda r: f"{int(r['raw_현재가']):,}원" if is_krx_ticker(r['티커']) else f"${r['raw_현재가']:,.2f}", axis=1
     )
 
     top15_df = final_df.head(15).reset_index(drop=True)

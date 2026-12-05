@@ -12,6 +12,8 @@ import io
 import os
 import re
 import json
+import time
+import threading
 import urllib.request
 import concurrent.futures
 import pandas as pd
@@ -554,31 +556,123 @@ def fetch_stock_history(ticker: str, select_mode: str = "", period: str = "1y") 
         return pd.DataFrame()
 
 
-def fetch_fundamental_data(ticker: str, select_mode: str = "") -> dict:
+_FUND_CACHE = {}
+_FUND_CACHE_LOCK = threading.Lock()
+_FUND_CACHE_TTL_SEC = 1800
+
+
+def fetch_fundamental_data(ticker: str, select_mode: str = "", fetch_live: bool = True) -> dict:
     """
-    개별 종목의 펀더멘탈(ROE, 이익성장률, 섹터, 종목명) 즉시 수집/매핑
+    개별 종목의 실시간 펀더멘탈(ROE, 이익성장률, 매출성장률, 섹터, 종목명) 수집 및 캐싱
     """
     name = get_stock_name(ticker)
-    sector = 'Technology'
-    roe = 0.12
-    growth = 0.10
+    search_tk = clean_ticker(ticker, select_mode)
+    cache_key = search_tk or str(ticker).strip().upper()
 
-    return {
+    if not fetch_live:
+        with _FUND_CACHE_LOCK:
+            cached = _FUND_CACHE.get(cache_key)
+            if cached and (time.time() - cached[0] < _FUND_CACHE_TTL_SEC):
+                res = dict(cached[1])
+                res['티커'] = ticker
+                res['종목명'] = name if name != ticker else res.get('종목명', name)
+                return res
+        return {
+            '티커': ticker,
+            '종목명': name,
+            '섹터': '미조회',
+            'ROE': None,
+            '이익성장': None,
+            '매출성장': None,
+            '실제조회': False
+        }
+
+    with _FUND_CACHE_LOCK:
+        cached = _FUND_CACHE.get(cache_key)
+        if cached and (time.time() - cached[0] < _FUND_CACHE_TTL_SEC):
+            res = dict(cached[1])
+            res['티커'] = ticker
+            if name and name != ticker:
+                res['종목명'] = name
+            return res
+
+    sector = 'Other'
+    roe = None
+    growth = None
+    rev_growth = None
+    fetched_ok = False
+
+    try:
+        info = yf.Ticker(search_tk).info or {}
+        if info:
+            fetched_ok = True
+            sector = info.get('sector') or info.get('category') or 'Other'
+            raw_roe = info.get('returnOnEquity')
+            if raw_roe is not None and not pd.isna(raw_roe):
+                roe = float(raw_roe)
+
+            raw_eg = info.get('earningsGrowth')
+            if raw_eg is None or pd.isna(raw_eg):
+                raw_eg = info.get('earningsQuarterlyGrowth')
+            if raw_eg is not None and not pd.isna(raw_eg):
+                growth = float(raw_eg)
+
+            raw_rg = info.get('revenueGrowth')
+            if raw_rg is not None and not pd.isna(raw_rg):
+                rev_growth = float(raw_rg)
+
+            if (not name or name == ticker) and (info.get('shortName') or info.get('longName')):
+                raw_nm = info.get('shortName') or info.get('longName')
+                name = str(raw_nm).split(',')[0].strip()
+                NAME_DICT[ticker] = name
+    except Exception:
+        fetched_ok = False
+
+    result = {
         '티커': ticker,
         '종목명': name,
         '섹터': sector,
         'ROE': roe,
-        '이익성장': growth
+        '이익성장': growth,
+        '매출성장': rev_growth,
+        '실제조회': fetched_ok
     }
+
+    if fetched_ok:
+        with _FUND_CACHE_LOCK:
+            _FUND_CACHE[cache_key] = (time.time(), dict(result))
+
+    return result
+
+
+def fetch_fundamentals_map(tickers: list, select_mode: str = "", max_workers: int = 12) -> dict:
+    """
+    지정된 후보 종목들의 실시간 펀더멘탈을 멀티스레드로 고속 병렬 수집하여 {ticker: dict} 반환
+    """
+    results = {}
+    unique_tks = list(dict.fromkeys([t for t in tickers if t]))
+    if not unique_tks:
+        return results
+
+    workers = min(max_workers, len(unique_tks))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        future_map = {
+            executor.submit(fetch_fundamental_data, tk, select_mode, True): tk
+            for tk in unique_tks
+        }
+        for fut in concurrent.futures.as_completed(future_map):
+            tk = future_map[fut]
+            try:
+                results[tk] = fut.result()
+            except Exception:
+                results[tk] = fetch_fundamental_data(tk, select_mode=select_mode, fetch_live=False)
+    return results
 
 
 def fetch_all_fundamentals_batch(tickers: list, select_mode: str = "") -> list:
     """
-    전 종목 펀더멘탈 초고속 배치 로딩 (950개 0.01초 처리)
+    전 종목 펀더멘탈 병렬 배치 로딩
     """
-    results = []
-    for ticker in tickers:
-        f_data = fetch_fundamental_data(ticker, select_mode=select_mode)
-        results.append(f_data)
-    return results
+    f_map = fetch_fundamentals_map(tickers, select_mode=select_mode)
+    return [f_map[tk] for tk in tickers if tk in f_map]
 

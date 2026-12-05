@@ -64,7 +64,7 @@
     },
     "일반계좌(국내)": {
       "type": "단기/배당",
-      "cash_krw": 8997,
+      "cash_krw": 9000,
       "cash_usd": 0.0,
       "holdings": [
         {
@@ -194,7 +194,7 @@
           "ticker": "IRP",
           "name": "IRP",
           "shares": 1.0,
-          "avg_price": 2894095,
+          "avg_price": 2910740,
           "target_weight": 0.99,
           "dividend_yield": 0.0,
           "asset_category": "🌱 글로벌 코어 지수"
