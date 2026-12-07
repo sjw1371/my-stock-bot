@@ -64,7 +64,7 @@
     },
     "일반계좌(국내)": {
       "type": "단기/배당",
-      "cash_krw": 9000,
+      "cash_krw": 1053686,
       "cash_usd": 0.0,
       "holdings": [
         {
@@ -75,15 +75,6 @@
           "target_weight": 0.4,
           "dividend_yield": 2.8,
           "asset_category": "💰 고배당 & 인컴"
-        },
-        {
-          "ticker": "360750.KS",
-          "name": "TIGER 미국S&P500",
-          "shares": 44,
-          "avg_price": 24726,
-          "target_weight": 0.3,
-          "dividend_yield": 0.9,
-          "asset_category": "🌱 글로벌 코어 지수"
         },
         {
           "ticker": "0035T0.KS",
@@ -100,7 +91,7 @@
     "일반계좌(해외)": {
       "type": "단기퀀트스윙",
       "cash_krw": 0,
-      "cash_usd": 1531.91,
+      "cash_usd": 1531.96,
       "holdings": [
         {
           "ticker": "JNJ",
@@ -143,7 +134,7 @@
     },
     "ISA": {
       "type": "장기적립",
-      "cash_krw": 154339,
+      "cash_krw": 42808,
       "cash_usd": 0.0,
       "holdings": [
         {
@@ -158,8 +149,8 @@
         {
           "ticker": "446720.KS",
           "name": "SOL 미국배당다우존스",
-          "shares": 204,
-          "avg_price": 13805,
+          "shares": 211,
+          "avg_price": 13796,
           "target_weight": 0.35,
           "dividend_yield": 3.0,
           "asset_category": "💰 고배당 & 인컴"
@@ -167,8 +158,8 @@
         {
           "ticker": "476760.KS",
           "name": "ACE 미국30년국채액티브",
-          "shares": 32,
-          "avg_price": 8596,
+          "shares": 34,
+          "avg_price": 8581,
           "target_weight": 0.15,
           "dividend_yield": 4.2,
           "asset_category": "💰 고배당 & 인컴"
@@ -335,6 +326,12 @@
       "equity": 37858980.0,
       "cost": 38322000.0,
       "return_pct": -1.21
+    },
+    {
+      "date": "2026-12-07",
+      "equity": 37526196.0,
+      "cost": 38322000.0,
+      "return_pct": -2.08
     }
   ],
   "target_allocation": {
