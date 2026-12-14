@@ -2,14 +2,14 @@
   "accounts": {
     "연금저축펀드": {
       "type": "장기적립",
-      "cash_krw": 10082,
+      "cash_krw": 7925,
       "cash_usd": 0.0,
       "holdings": [
         {
           "ticker": "360750.KS",
           "name": "TIGER 미국S&P500",
-          "shares": 126,
-          "avg_price": 25500,
+          "shares": 170,
+          "avg_price": 25000,
           "target_weight": 0.3,
           "dividend_yield": 0.9,
           "asset_category": "🌱 글로벌 코어 지수"
@@ -17,8 +17,8 @@
         {
           "ticker": "487230.KS",
           "name": "KODEX 미국AI전력핵심인프라",
-          "shares": 179,
-          "avg_price": 22556,
+          "shares": 180,
+          "avg_price": 22504,
           "target_weight": 0.15,
           "dividend_yield": 0.4,
           "asset_category": "🤖 테마 & 미래혁신"
@@ -26,7 +26,7 @@
         {
           "ticker": "402970.KS",
           "name": "ACE 미국배당다우존스",
-          "shares": 195,
+          "shares": 125,
           "avg_price": 14224,
           "target_weight": 0.3,
           "dividend_yield": 2.8,
@@ -57,14 +57,14 @@
           "avg_price": 12174,
           "target_weight": 0.05,
           "dividend_yield": 18.2,
-          "asset_category": "🌱 글로벌 코어 지수"
+          "asset_category": "💰 고배당 & 인컴"
         }
       ],
       "net_deposit": 15000000
     },
     "일반계좌(국내)": {
       "type": "단기/배당",
-      "cash_krw": 1053686,
+      "cash_krw": 30121,
       "cash_usd": 0.0,
       "holdings": [
         {
@@ -79,19 +79,19 @@
         {
           "ticker": "0035T0.KS",
           "name": "PLUS 글로벌휴머노이드로봇액티브",
-          "shares": 120,
+          "shares": 125,
           "avg_price": 20488,
           "target_weight": 0.3,
           "dividend_yield": 0.5,
           "asset_category": "🤖 테마 & 미래혁신"
         }
       ],
-      "net_deposit": 1490000
+      "net_deposit": 476000
     },
     "일반계좌(해외)": {
       "type": "단기퀀트스윙",
       "cash_krw": 0,
-      "cash_usd": 1531.96,
+      "cash_usd": 1864.67,
       "holdings": [
         {
           "ticker": "JNJ",
@@ -112,15 +112,6 @@
           "asset_category": "🚀 퀀트 스윙 & 모멘텀"
         },
         {
-          "ticker": "EXPD",
-          "name": "익스페디터스",
-          "shares": 8.34,
-          "avg_price": 192.31,
-          "target_weight": 0.25,
-          "dividend_yield": 0.8,
-          "asset_category": "🚀 퀀트 스윙 & 모멘텀"
-        },
-        {
           "ticker": "SNDK",
           "name": "샌디스크",
           "shares": 30.0,
@@ -128,20 +119,29 @@
           "target_weight": 0.25,
           "dividend_yield": 0.0,
           "asset_category": "🚀 퀀트 스윙 & 모멘텀"
+        },
+        {
+          "ticker": "MA",
+          "name": "마스터카드",
+          "shares": 2.0,
+          "avg_price": 676.76,
+          "target_weight": 0.25,
+          "dividend_yield": 0.5,
+          "asset_category": "🚀 퀀트 스윙 & 모멘텀"
         }
       ],
       "net_deposit": 11000000
     },
     "ISA": {
       "type": "장기적립",
-      "cash_krw": 42808,
+      "cash_krw": 5074,
       "cash_usd": 0.0,
       "holdings": [
         {
           "ticker": "368590.KS",
           "name": "RISE 미국나스닥100",
-          "shares": 151,
-          "avg_price": 30201,
+          "shares": 155,
+          "avg_price": 30077,
           "target_weight": 0.5,
           "dividend_yield": 0.5,
           "asset_category": "🌱 글로벌 코어 지수"
@@ -149,8 +149,8 @@
         {
           "ticker": "446720.KS",
           "name": "SOL 미국배당다우존스",
-          "shares": 211,
-          "avg_price": 13796,
+          "shares": 280,
+          "avg_price": 13715,
           "target_weight": 0.35,
           "dividend_yield": 3.0,
           "asset_category": "💰 고배당 & 인컴"
@@ -158,14 +158,14 @@
         {
           "ticker": "476760.KS",
           "name": "ACE 미국30년국채액티브",
-          "shares": 34,
-          "avg_price": 8581,
+          "shares": 36,
+          "avg_price": 8578,
           "target_weight": 0.15,
           "dividend_yield": 4.2,
           "asset_category": "💰 고배당 & 인컴"
         }
       ],
-      "net_deposit": 7732000
+      "net_deposit": 8742001
     },
     "IRP및코인": {
       "type": "자산배분",
@@ -332,6 +332,18 @@
       "equity": 37526196.0,
       "cost": 38322000.0,
       "return_pct": -2.08
+    },
+    {
+      "date": "2026-12-12",
+      "equity": 36229943.0,
+      "cost": 38308001.0,
+      "return_pct": -5.42
+    },
+    {
+      "date": "2026-12-14",
+      "equity": 36486160.0,
+      "cost": 38318001.0,
+      "return_pct": -4.78
     }
   ],
   "target_allocation": {
