@@ -11,7 +11,68 @@ import re
 import pandas as pd
 import numpy as np
 
+try:
+    from data_fetch import DEFAULT_USD_KRW_RATE
+except Exception:
+    DEFAULT_USD_KRW_RATE = 1350.0
+
 _KRX_TICKER_RE = re.compile(r'^\d[0-9A-Z]{5}$')
+
+
+def compute_dual_stop_loss(
+    curr_price: float,
+    ref_price: float,
+    ma50: float = None,
+    pivot_low: float = None,
+    fixed_stop_pct: float = 0.07
+) -> dict:
+    """
+    이중 손절 기준 산출:
+    - 고정 손절(-7% 등)과 구조적 이탈(피벗/전저점, 50일선 하회) 중 먼저 도달하는 쪽을 활성 손절선으로 선정
+    """
+    curr_p = float(curr_price or 0.0)
+    base_p = float(ref_price or curr_p or 0.0)
+    fixed_stop = base_p * (1.0 - float(fixed_stop_pct)) if base_p > 0 else 0.0
+
+    struct_candidates = []
+    if ma50 is not None and pd.notna(ma50) and float(ma50) > 0:
+        struct_candidates.append(("50일선", float(ma50)))
+    if pivot_low is not None and pd.notna(pivot_low) and float(pivot_low) > 0:
+        struct_candidates.append(("전저점/피벗", float(pivot_low)))
+
+    if struct_candidates:
+        structural_basis, structural_stop = max(struct_candidates, key=lambda x: x[1])
+    else:
+        structural_basis, structural_stop = "없음", 0.0
+
+    # 먼저 도달하는(= 더 높은) 기준을 실효 손절가로 채택
+    if structural_stop > fixed_stop:
+        effective_stop = structural_stop
+        active_rule = f"구조적 이탈({structural_basis})"
+    else:
+        effective_stop = fixed_stop
+        active_rule = f"고정 -{fixed_stop_pct * 100:.0f}%"
+
+    is_fixed_hit = bool(base_p > 0 and curr_p > 0 and curr_p <= fixed_stop)
+    hit_reasons = []
+    if is_fixed_hit:
+        hit_reasons.append(f"고정 -{fixed_stop_pct * 100:.0f}%")
+    for lbl, lvl in struct_candidates:
+        if curr_p > 0 and curr_p < lvl:
+            hit_reasons.append(f"{lbl} 이탈")
+
+    is_triggered = len(hit_reasons) > 0
+    return {
+        'fixed_stop_price': fixed_stop,
+        'structural_stop_price': structural_stop,
+        'structural_basis': structural_basis,
+        'effective_stop_price': effective_stop,
+        'active_rule': active_rule,
+        'is_fixed_triggered': is_fixed_hit,
+        'is_structural_triggered': any(r != f"고정 -{fixed_stop_pct * 100:.0f}%" for r in hit_reasons),
+        'is_triggered': is_triggered,
+        'trigger_reason': " / ".join(hit_reasons) if hit_reasons else "정상"
+    }
 
 
 def is_krx_ticker(ticker: str) -> bool:
@@ -319,7 +380,18 @@ def evaluate_trend_and_sepa(
             kelly_f = 0.04
         recommended_weight = max(0.04, float(kelly_f * 0.5)) if trend_template_pass else 0.02
 
-        stop_loss_price = curr_price * 0.93
+        pivot_low_20 = float(np.min(lows[-20:])) if n >= 20 else float(np.min(lows))
+        dual_stop = compute_dual_stop_loss(
+            curr_price=curr_price,
+            ref_price=curr_price,
+            ma50=ma50_curr,
+            pivot_low=pivot_low_20,
+            fixed_stop_pct=0.07
+        )
+        as_of_str = str(df.index[-1])[:10] if len(df.index) > 0 else ""
+        prev_close = float(close_series.iloc[-2]) if len(close_series) >= 2 else curr_price
+        day_gap_pct = ((curr_price - prev_close) / prev_close) * 100.0 if prev_close > 0 else 0.0
+        has_gap_flag = bool(abs(day_gap_pct) >= 8.0)
 
         return {
             '티커': ticker,
@@ -346,7 +418,15 @@ def evaluate_trend_and_sepa(
             'MA200': ma200_curr,
             '52주신고가': high_52wk,
             '52주신저가': low_52wk,
-            '손절라인': stop_loss_price,
+            '전저점20': round(float(pivot_low_20), 2),
+            '고정손절가': round(float(dual_stop['fixed_stop_price']), 2),
+            '구조적손절가': round(float(dual_stop['structural_stop_price']), 2),
+            '실효손절가': round(float(dual_stop['effective_stop_price']), 2),
+            '손절기준구분': dual_stop['active_rule'],
+            '손절라인': dual_stop['effective_stop_price'],
+            '데이터기준일': as_of_str,
+            '시세괴리플래그': has_gap_flag,
+            '폴백여부': False,
             '트렌드_템플릿': "✅ PASS" if trend_template_pass else f"⚠️ {passed_conditions_count}/8",
             '템플릿_통과수': passed_conditions_count,
             '템플릿_PASS여부': trend_template_pass,
@@ -363,7 +443,10 @@ def get_fallback_data(ticker: str) -> dict:
         '켈리비중': 0.04, 'ATR': price * 0.025, '거래량배수': 1.0, 'VCP수축': False,
         '거래량고갈': False, '피벗초입돌파': False, '피벗유효여부': False, '눌림목지지': False, '단기과열여부': False, 'VCP패턴': False,
         'MA20': price * 1.03, 'MA50': price * 1.04, 'MA150': price * 1.05, 'MA200': price * 1.06,
-        'MA60': price * 1.06, '52주신고가': price * 1.2, '52주신저가': price * 0.7, '손절라인': price * 0.93,
+        'MA60': price * 1.06, '52주신고가': price * 1.2, '52주신저가': price * 0.7,
+        '전저점20': price * 0.94, '고정손절가': price * 0.93, '구조적손절가': price * 0.94,
+        '실효손절가': price * 0.94, '손절기준구분': '데이터 폴백(참고)', '손절라인': price * 0.93,
+        '데이터기준일': '', '시세괴리플래그': True, '폴백여부': True,
         '트렌드_템플릿': "⚠️ 6/8", '템플릿_통과수': 6, '템플릿_PASS여부': False,
         'c1': True, 'c2': True, 'c3': True, 'c4': True, 'c5': True, 'c6': False, 'c7': False, 'c8': True
     }
@@ -428,56 +511,66 @@ def calculate_portfolio_allocation(
     market_status: str,
     strategy_mode: str = "기존 (엄격 모드 - 150% & 5%)",
     capital: float = 10000000,
-    exchange_rate: float = 1350
+    exchange_rate: float = DEFAULT_USD_KRW_RATE
 ) -> pd.DataFrame:
     """
-    Stage 4-5 자산배분 및 퀀트 랭킹 엔진 (원전 완벽 구현 실전형 모델)
+    Stage 4-5 자산배분 및 퀀트 랭킹 엔진 (최초 진입 Starter 기준 사이징 + 피라미딩 분리 + 국면별 노출 상한)
     """
     if pipeline_df is None or pipeline_df.empty:
         return None
 
-    # 시장 셧다운 판정: 하락장(🔴 OFF)일 경우 신규 매수 전면 차단
-    is_market_shutdown = "🔴" in market_status
+    # 시장 셧다운 판정: 하락장(🔴 OFF)일 경우 파일럿 정찰만 허용 (총 노출 상한 25%)
+    is_market_shutdown = "🔴" in str(market_status)
+    is_market_on = "🟢" in str(market_status)
 
     df = pipeline_df.copy()
 
     # 하락 추세 종목(MA20 < MA60 이면서 주가 < MA20) 사전 배제
-    df = df[~((df['현재가'] < df['MA20']) & (df['MA20'] < df['MA60']))]
-    if df.empty:
-        df = pipeline_df.copy()
+    valid_trend_df = df[~((df['현재가'] < df['MA20']) & (df['MA20'] < df['MA60']))]
+    if not valid_trend_df.empty:
+        df = valid_trend_df
 
-    # ★ 단계별 미너비니 고정 비중 체계 도입 (켈리는 보조 참고용으로만 활용)
-    # 미너비니 원전: 초입 5% → 확인 후 추가 5% 피라미딩, 하락장 정찰 2~3%
-    # 켈리 공식은 일간 수익률 기반으로 50~55% 승률에서 무의미한 값 산출 → 최종비중 계산 제외
+    # ★ 단계별 미너비니 고정 Starter(최초 진입) 비중 체계 (켈리비중은 참고용 컬럼으로만 보존)
     base_stage_weights = {
-        'pivot_entry':  0.05,   # 피벗 초입 돌파: 5% (최우선 타점)
-        'pullback':     0.04,   # 20일선 눌림목: 4% (저위험 2순위)
-        'vcp_ready':    0.03,   # VCP 수축 완료 (돌파 대기): 3%
-        'momentum':     0.03,   # 거래량 동반 추가 매수: 3%
-        'hold':         0.02,   # 보유/관망: 2% (신규 진입 비추천)
-        'bear_pilot':   0.025,  # 하락장 정찰병: 2.5%
+        'pivot_entry':  0.05,   # 피벗 초입 돌파(Starter): 5%
+        'pullback':     0.04,   # 20일선 눌림목(Starter): 4%
+        'vcp_ready':    0.03,   # VCP 수축 완료 대기(Starter): 3%
+        'momentum':     0.03,   # 거래량 동반 강세(신규 진입 시 Starter 3% / 피라미딩 별도 조건)
+        'hold':         0.02,   # 보유/관망: 2%
+        'bear_pilot':   0.025,  # 하락장 파일럿 정찰병: 2.5%
     }
-    # 시장 국면별 멀티플라이어 (미너비니: ON=100%, CAUTION=50%, OFF=파일럿만)
-    market_multiplier = 1.0 if "🟢" in market_status else 0.5
-    df['켈리비중'] = df['켈리비중'].fillna(0.04)
-    df['최종비중'] = df['켈리비중'] * market_multiplier
-    # 하락장에서는 개별 종목 비중을 2.0%~3.0%로 정찰 캡핑하여 리스크를 0.1% 미만으로 통제
-    if is_market_shutdown:
-        df['최종비중'] = df['최종비중'].clip(lower=0.02, upper=0.03)
+    # 국면별 배수 및 총 노출 상한 일관화 (ON: 100%, CAUTION: 50%, OFF: 25%)
+    if is_market_on:
+        market_multiplier = 1.0
+        max_total_exposure = 1.00
+    elif is_market_shutdown:
+        market_multiplier = 0.5
+        max_total_exposure = 0.25
+    else:
+        market_multiplier = 0.5
+        max_total_exposure = 0.50
+
+    if '켈리비중' in df.columns:
+        df['켈리참고(%)'] = (pd.to_numeric(df['켈리비중'], errors='coerce').fillna(0.0) * 100).round(1)
+    else:
+        df['켈리참고(%)'] = 0.0
 
     portfolio_status = []
     sort_priority = []
     assigned_weights = []
+    entry_types = []
+    pyramid_conds = []
 
     min_vol_ratio, max_pivot_pct = parse_strategy_thresholds(strategy_mode)
 
     for _, row in df.iterrows():
-        curr = float(row['현재가']) if pd.notna(row['현재가']) else 100.0
-        ma20 = float(row['MA20']) if pd.notna(row['MA20']) else curr
-        ma60 = float(row['MA60']) if pd.notna(row['MA60']) else curr
-        disp_20 = float(row['피벗거리(%)']) if pd.notna(row['피벗거리(%)']) else 0.0
+        is_fallback = bool(row.get('폴백여부', False))
+        curr = float(row['현재가']) if pd.notna(row.get('현재가')) else 0.0
+        ma20 = float(row['MA20']) if pd.notna(row.get('MA20')) else curr
+        ma60 = float(row['MA60']) if pd.notna(row.get('MA60')) else curr
+        disp_20 = float(row['피벗거리(%)']) if pd.notna(row.get('피벗거리(%)')) else 0.0
         pivot_dist = float(row.get('피벗돌파율(%)', 0.0)) if pd.notna(row.get('피벗돌파율(%)', 0.0)) else 0.0
-        vol_ratio = float(row['거래량배수']) if pd.notna(row['거래량배수']) else 1.0
+        vol_ratio = float(row['거래량배수']) if pd.notna(row.get('거래량배수')) else 1.0
         is_template_pass = bool(row.get('템플릿_PASS여부', False))
         is_valid_pivot = bool(row.get('피벗유효여부', row.get('피벗초입돌파', False)))
         is_pivot_entry = bool(is_valid_pivot and (0.0 <= pivot_dist <= max_pivot_pct) and (vol_ratio >= min_vol_ratio))
@@ -486,66 +579,99 @@ def calculate_portfolio_allocation(
         is_vcp_ready = bool(row.get('VCP수축', False) and row.get('거래량고갈', False))
         grade = str(row.get('등급', ''))
 
+        # 0. 시세 폴백 데이터 격리 (가짜 시세 매수 추천 차단)
+        if is_fallback or curr <= 0:
+            stage = "⚪ 시세 미수신"
+            strategy = "⚪ 실시간 시세 부족 (폴백 데이터 — 매수 대상 제외)"
+            priority = 98
+            assigned_w = 0.000
+            entry_t = "🚫 제외 (데이터 부족)"
+            pyr_c = "불가 (시세 확인 필요)"
+
         # 1. 시장 하락장(🔴 OFF) 시 마크 미너비니 특수 기동대 분기
-        if is_market_shutdown:
+        elif is_market_shutdown:
             if is_template_pass and (is_pivot_entry or is_pullback or curr >= ma20):
                 stage = "🦅 차기 10배 주도주"
-                strategy = "🦅 [미너비니 특수전] 차기 10배 주도주 후보 (2~3% 파일럿 정찰 매수 | 손절 -3% 엄수)"
+                strategy = "🦅 [미너비니 특수전] 차기 10배 주도주 후보 (2.5% 파일럿 정찰 | 손절 -3%/구조적이탈 엄수)"
                 priority = 1
-                assigned_w = 0.025
+                assigned_w = base_stage_weights['bear_pilot']
+                entry_t = "🦅 정찰 진입 (Pilot)"
+                pyr_c = "조건부 (+5% 수익 & 지수 안정 확인 후 추가)"
             elif ("A" in grade or "B+" in grade) and curr >= ma60:
                 stage = "💎 퀄리티 방어"
-                strategy = "🛡️ [우량주 방어선] 펀더멘털 A급 눌림목 지지 (소액 분할 매수 | 손절 -5%)"
+                strategy = "🛡️ [우량주 방어선] 펀더멘털 우량 눌림목 지지 (소액 정찰 2.0% | 손절 -5%)"
                 priority = 2
                 assigned_w = 0.020
+                entry_t = "🛡️ 방어 정찰 (Pilot)"
+                pyr_c = "대기 (시장 🔴 OFF 중 추가매수 자제)"
             elif is_vcp_ready:
                 stage = "⏳ VCP 수축 대기"
                 strategy = "⏳ [바닥 확인 대기] VCP 변동성 수축 중 (시장 반등일 돌파 대기)"
                 priority = 3
                 assigned_w = 0.015
+                entry_t = "⏳ 돌파 대기 (Watch)"
+                pyr_c = "보류 (Follow-Through Day 이후)"
             elif curr >= ma20:
                 stage = "2단계 (안정)"
                 strategy = "📈 [상대적 강세] 지수 대비 선방 중 (관망 유지 & 정찰 후보)"
                 priority = 4
                 assigned_w = 0.015
+                entry_t = "👀 정찰 후보 (Watch)"
+                pyr_c = "보류 (지수 반등 확인 후)"
             else:
                 stage = "시장 관망"
                 strategy = "🛑 하락장 관망 (현금 보존 & 추세 이탈 종목 매수 금지)"
                 priority = 90
                 assigned_w = 0.000
+                entry_t = "🚫 진입 금지"
+                pyr_c = "금지 (하락장)"
 
         # 2. 역배열 하락세
         elif curr < ma20 and ma20 < ma60:
             stage, strategy, priority = "5단계 (하락)", "❌ 매수 금지 (하방 이탈)", 99
             assigned_w = 0.000
+            entry_t = "🚫 진입 금지"
+            pyr_c = "금지 (역배열 하락)"
 
-        # 3. 단기 과열 (추격 매수 차단: 피벗 돌파율 +3% 이상만 기준)
-        # ★ 개선: disp_20 > 5.5 조건 제거 — 미너비니는 피벗 돌파율로만 과열 판정
-        # (20일선 이격 5.5%는 추세 추종 중 정상 범위일 수 있음)
+        # 3. 단기 과열 (피벗 허용치 초과 상투는 추격 매수 차단)
         elif is_over_chased:
-            stage, strategy, priority = "2단계 (과열)", "🚨 단기 과열 (추격 매수 금지 - 고점 덫)", 8
+            stage, strategy, priority = "2단계 (과열)", "🚨 단기 과열 (추격 매수 금지 - 눌림목 대기)", 8
             assigned_w = 0.000
+            entry_t = "🚫 추격 금지"
+            pyr_c = "보류 (20일선 눌림목 형성 시 재평가)"
 
-        # 4. 트렌드 템플릿 PASS 종목의 정밀 실전 타점
+        # 4. 트렌드 템플릿 PASS 종목의 정밀 실전 타점 (초기진입 vs 피라미딩 분리)
         elif is_template_pass:
             if is_pivot_entry:
-                stage, strategy, priority = "3단계 (가속)", "🔥 VCP 피벗 초입 돌파 (최우선 매수)", 1
+                stage, strategy, priority = "3단계 (가속)", "🔥 VCP 피벗 초입 돌파 (최초 진입 1순위)", 1
                 assigned_w = base_stage_weights['pivot_entry'] * market_multiplier
+                entry_t = "🟢 초기진입 (Starter)"
+                pyr_c = f"가능 (+5% 확인 & 거래량 ≥{min_vol_ratio:.1f}x 시 +{assigned_w*50:.1f}% 불타기)"
             elif is_pullback:
-                stage, strategy, priority = "2단계 (수축)", "💎 20일선 거래량 마른 눌림목 (저위험 매수)", 2
+                stage, strategy, priority = "2단계 (수축)", "💎 20일선 거래량 마른 눌림목 (저위험 초기진입)", 2
                 assigned_w = base_stage_weights['pullback'] * market_multiplier
+                entry_t = "🟢 초기진입 (Starter)"
+                pyr_c = "가능 (전고점/피벗 재돌파 시 +2% 불타기)"
             elif is_vcp_ready and 0.0 <= disp_20 <= 3.0:
                 stage, strategy, priority = "2단계 (수축)", "⏳ VCP 수축 완료 (돌파 임박 대기)", 3
                 assigned_w = base_stage_weights['vcp_ready'] * market_multiplier
-            elif vol_ratio >= 1.3 and 0.0 <= disp_20 <= 3.5:
-                stage, strategy, priority = "3단계 (가속)", "🔥 불타기 (거래량 동반 추가 매수)", 4
+                entry_t = "⏳ 돌파 대기 (Watch)"
+                pyr_c = "대기 (피벗 돌파 시 1차 진입 후 확인)"
+            elif vol_ratio >= min_vol_ratio and 0.0 <= disp_20 <= max_pivot_pct:
+                stage, strategy, priority = "3단계 (가속)", "🔥 추세 가속 돌파 (신규진입 Starter · 기존보유 불타기)", 4
                 assigned_w = base_stage_weights['momentum'] * market_multiplier
+                entry_t = "➕ 불타기/Starter 분리"
+                pyr_c = f"불타기 활성 (기보유자 +2~3% 증액 가능 / 신규는 {assigned_w*100:.1f}% Starter)"
             elif 0.0 <= disp_20 <= 4.0:
-                stage, strategy, priority = "2단계 (안정)", "📈 강력 보유 (추세 안정)", 5
+                stage, strategy, priority = "2단계 (안정)", "📈 강력 보유 (추세 안정 · 소액 정찰)", 5
                 assigned_w = base_stage_weights['hold'] * market_multiplier
+                entry_t = "👀 보유/소액진입"
+                pyr_c = "대기 (거래량 동반 새 피벗 돌파 시)"
             else:
                 stage, strategy, priority = "3단계 (가속)", "⚠️ 보유 (거래량 부족 추가 유보)", 6
                 assigned_w = 0.020 * market_multiplier
+                entry_t = "👀 보유 (Hold)"
+                pyr_c = "보류 (거래량 회복 확인 필요)"
 
         # 5. 트렌드 템플릿 미달 종목
         elif curr >= ma20 and ma20 >= ma60:
@@ -555,17 +681,28 @@ def calculate_portfolio_allocation(
             else:
                 stage, strategy, priority = "관망", "⚠️ 관망", 8
                 assigned_w = 0.000
+            entry_t = "👀 관망 (Watch)"
+            pyr_c = "금지 (SEPA 8대 조건 미달)"
 
         elif curr < ma20 and ma20 >= ma60:
             stage, strategy, priority = "4단계 (이탈)", "💰 익절 확정 혹은 리스크 축소 분할매도", 9
             assigned_w = 0.000
+            entry_t = "⚠️ 비중 축소"
+            pyr_c = "금지 (20일선 이탈)"
         else:
             stage, strategy, priority = "분석 대기", "관망", 10
             assigned_w = 0.000
+            entry_t = "👀 관망 (Watch)"
+            pyr_c = "보류"
 
-        portfolio_status.append({'현재_단계': stage, '전략제언': strategy})
+        portfolio_status.append({
+            '현재_단계': stage,
+            '전략제언': strategy,
+            '진입구분': entry_t,
+            '피라미딩_조건': pyr_c
+        })
         sort_priority.append(priority)
-        assigned_weights.append(assigned_w)
+        assigned_weights.append(round(float(assigned_w), 4))
 
     status_df = pd.DataFrame(portfolio_status)
     df = pd.concat([df.reset_index(drop=True), status_df], axis=1)
@@ -577,31 +714,66 @@ def calculate_portfolio_allocation(
     df['재무_순위'] = df['등급'].apply(_grade_rank) if '등급' in df.columns else 4
     df = df.sort_values(by=['우선순위', '템플릿_통과', '재무_순위', '피벗거리(%)'], ascending=[True, True, True, True])
 
-    # 섹터 비중 상한(35%) 적용
+    # 섹터 35% 캡 + 시장 국면별 총 노출 상한 일괄 적용 (결측 시 0.0으로 안전 처리)
     final_rows = []
     sector_weights = {}
+    curr_total_w = 0.0
 
     for _, row in df.iterrows():
         sec = row.get('섹터', 'Other')
+        if pd.isna(sec) or not str(sec).strip():
+            sec = 'Other'
         curr_sec_w = sector_weights.get(sec, 0.0)
-        w_val = float(row['최종비중']) if pd.notna(row['최종비중']) else 0.02
-        if curr_sec_w + w_val <= 0.35:
-            sector_weights[sec] = curr_sec_w + w_val
+        raw_w = row.get('최종비중', 0.0)
+        w_val = float(raw_w) if (pd.notna(raw_w) and float(raw_w) >= 0.0) else 0.0
+
+        if w_val <= 0.0:
+            row = row.copy()
+            row['최종비중'] = 0.0
+            final_rows.append(row)
+            continue
+
+        remaining_sec = max(0.0, 0.35 - curr_sec_w)
+        remaining_tot = max(0.0, max_total_exposure - curr_total_w)
+        allowed_w = round(min(w_val, remaining_sec, remaining_tot), 4)
+
+        if allowed_w >= 0.01:
+            row = row.copy()
+            row['최종비중'] = allowed_w
+            sector_weights[sec] = round(curr_sec_w + allowed_w, 4)
+            curr_total_w = round(curr_total_w + allowed_w, 4)
             final_rows.append(row)
 
     if not final_rows:
-        final_rows = [row for _, row in df.head(15).iterrows()]
+        # 모든 후보가 캡 등으로 제외된 경우 상위 15개 관망용으로 0% 유지 반환
+        fallback_rows = []
+        for _, row in df.head(15).iterrows():
+            r_cp = row.copy()
+            r_cp['최종비중'] = 0.0
+            fallback_rows.append(r_cp)
+        final_rows = fallback_rows
 
     final_df = pd.DataFrame(final_rows)
 
+    # 상위 15개 절단 후에도 합계가 max_total_exposure 이하인지 최종 보증
+    top15_df = final_df.head(15).copy().reset_index(drop=True)
+    top_sum = float(top15_df['최종비중'].fillna(0.0).sum())
+    if top_sum > max_total_exposure + 1e-6 and top_sum > 0:
+        scale = max_total_exposure / top_sum
+        top15_df['최종비중'] = (top15_df['최종비중'].fillna(0.0) * scale).round(4)
+
     qty_list = []
     raw_price_list = []
-    for _, row in final_df.iterrows():
+    for _, row in top15_df.iterrows():
         tk = str(row['티커'])
-        curr = float(row['현재가']) if pd.notna(row['현재가']) and row['현재가'] > 0 else 100.0
+        curr = float(row['현재가']) if pd.notna(row['현재가']) and row['현재가'] > 0 else 0.0
         raw_price_list.append(curr)
         w = float(row['최종비중']) if pd.notna(row['최종비중']) else 0.0
         allocated_capital = float(capital) * w
+
+        if curr <= 0 or w <= 0:
+            qty_list.append(0)
+            continue
 
         if is_krx_ticker(tk):
             cost_per_share = curr * 1.002
@@ -614,16 +786,153 @@ def calculate_portfolio_allocation(
             qty = 0
         qty_list.append(max(0, qty))
 
-    final_df['raw_현재가'] = raw_price_list
-    final_df['매수수량_숫자'] = qty_list
-    final_df['매수수량'] = [f"{q}주" for q in qty_list]
-    final_df['최종비중_숫자'] = (final_df['최종비중'].fillna(0.0) * 100).round(1)
-    final_df['최종비중(%)'] = final_df['최종비중_숫자'].astype(str) + '%'
-    final_df['현재가_표기'] = final_df.apply(
+    top15_df['raw_현재가'] = raw_price_list
+    top15_df['매수수량_숫자'] = qty_list
+    top15_df['매수수량'] = [f"{q}주" for q in qty_list]
+    top15_df['최종비중_숫자'] = (top15_df['최종비중'].fillna(0.0) * 100).round(1)
+    top15_df['최종비중(%)'] = top15_df['최종비중_숫자'].astype(str) + '%'
+    top15_df['총노출상한(%)'] = round(max_total_exposure * 100.0, 1)
+    top15_df['현재가_표기'] = top15_df.apply(
         lambda r: f"{int(r['raw_현재가']):,}원" if is_krx_ticker(r['티커']) else f"${r['raw_현재가']:,.2f}", axis=1
     )
-
-    top15_df = final_df.head(15).reset_index(drop=True)
     top15_df['순위'] = [f"{i+1}위" for i in range(len(top15_df))]
 
     return top15_df
+
+
+def run_quant_scan_core(
+    select_mode: str,
+    raw_input_tickers: str = "",
+    strategy_mode: str = "기존 (엄격 모드 - 150% & 5%)"
+) -> dict:
+    """
+    main.py와 app.py가 공유하는 단일 스캔·평가 코어 파이프라인.
+    (capital / exchange_rate와 무관한 시세·SEPA·펀더멘탈 단계만 수행하여 캐시 재사용 극대화)
+    """
+    from data_fetch import (
+        fetch_universe_tickers,
+        fetch_macro_data,
+        get_market_benchmarks,
+        select_benchmark_for_ticker,
+        fetch_all_stock_history_batch,
+        fetch_fundamental_data,
+        fetch_fundamentals_map,
+        get_stock_name
+    )
+
+    tickers = fetch_universe_tickers(select_mode, raw_input_tickers)
+    macro_data = fetch_macro_data()
+    market_score, market_status, vix, detail_logs, indices_summary = evaluate_macro(macro_data)
+    benchmarks = get_market_benchmarks(macro_data)
+    stock_dfs = fetch_all_stock_history_batch(tickers, select_mode=select_mode, period='1y')
+
+    pipeline_records = []
+    for ticker in tickers:
+        df = stock_dfs.get(ticker, pd.DataFrame())
+        bm_for_tk = select_benchmark_for_ticker(ticker, benchmarks)
+        sepa_res = evaluate_trend_and_sepa(ticker, df, bm_for_tk, strategy_mode=strategy_mode)
+        pipeline_records.append(sepa_res)
+
+    pipeline_df = pd.DataFrame(pipeline_records)
+
+    all_pipe_tickers = pipeline_df['티커'].tolist()
+    if len(all_pipe_tickers) <= 45:
+        cand_tickers = all_pipe_tickers
+    else:
+        rank_df = pipeline_df.copy()
+        rank_df['_valid'] = ~rank_df['폴백여부'].astype(bool)
+        rank_df['_above_ma20'] = rank_df['현재가'] >= rank_df['MA20']
+        rank_df['_above_ma60'] = rank_df['현재가'] >= rank_df['MA60']
+        rank_df['_abs_disp'] = rank_df['피벗거리(%)'].abs()
+        rank_df = rank_df.sort_values(
+            by=['_valid', '템플릿_PASS여부', 'VCP패턴', '_above_ma20', '_above_ma60', '템플릿_통과수', '_abs_disp'],
+            ascending=[False, False, False, False, False, False, True]
+        )
+        cand_tickers = rank_df['티커'].head(50).tolist()
+
+    live_fund_map = fetch_fundamentals_map(cand_tickers, select_mode=select_mode, max_workers=12)
+
+    fund_records = []
+    for ticker in all_pipe_tickers:
+        f_data = live_fund_map.get(ticker) or fetch_fundamental_data(ticker, select_mode=select_mode, fetch_live=False)
+        e_fund = evaluate_fundamentals(f_data)
+        fund_records.append(e_fund)
+
+    fund_df = pd.DataFrame(fund_records)
+    pipeline_df = pd.merge(
+        pipeline_df,
+        fund_df[['티커', '종목명', '섹터', 'ROE(%)', '이익성장(%)', '등급', '실제조회']],
+        on='티커'
+    )
+
+    if '종목명' in pipeline_df.columns:
+        pipeline_df['종목명'] = pipeline_df.apply(
+            lambda r: get_stock_name(r['티커']) if (pd.isna(r['종목명']) or str(r['종목명']).strip() == str(r['티커']).strip()) else r['종목명'],
+            axis=1
+        )
+
+    return {
+        'select_mode': select_mode,
+        'raw_input_tickers': raw_input_tickers,
+        'strategy_mode': strategy_mode,
+        'tickers': tickers,
+        'market_score': market_score,
+        'market_status': market_status,
+        'vix': vix,
+        'detail_logs': detail_logs,
+        'indices_summary': indices_summary,
+        'pipeline_df': pipeline_df,
+        'stock_dfs': stock_dfs
+    }
+
+
+def finalize_quant_allocation(
+    core_res: dict,
+    strategy_mode: str = "기존 (엄격 모드 - 150% & 5%)",
+    capital: float = 10000000,
+    exchange_rate: float = DEFAULT_USD_KRW_RATE
+) -> dict:
+    """
+    코어 스캔 결과를 바탕으로 자산 규모·환율 기반 매수 수량 산출 및 미조회 펀더멘탈 보완
+    """
+    from data_fetch import fetch_fundamentals_map
+
+    select_mode = core_res.get('select_mode', '')
+    market_status = core_res.get('market_status', '🟡 CAUTION')
+    pipeline_df = core_res['pipeline_df'].copy()
+
+    final_df = calculate_portfolio_allocation(
+        pipeline_df=pipeline_df,
+        market_status=market_status,
+        strategy_mode=strategy_mode,
+        capital=capital,
+        exchange_rate=exchange_rate
+    )
+
+    if final_df is not None and not final_df.empty and '실제조회' in final_df.columns:
+        missing_tks = final_df.loc[final_df['실제조회'] == False, '티커'].tolist()
+        if missing_tks:
+            extra_map = fetch_fundamentals_map(missing_tks, select_mode=select_mode, max_workers=10)
+            for tk, f_data in extra_map.items():
+                e_fund = evaluate_fundamentals(f_data)
+                mask = pipeline_df['티커'] == tk
+                for col in ['섹터', 'ROE(%)', '이익성장(%)', '등급', '실제조회']:
+                    pipeline_df.loc[mask, col] = e_fund[col]
+                if pd.notna(e_fund.get('종목명')) and str(e_fund['종목명']).strip() != str(tk).strip():
+                    cur_nm = pipeline_df.loc[mask, '종목명'].iloc[0]
+                    if pd.isna(cur_nm) or str(cur_nm).strip() == str(tk).strip():
+                        pipeline_df.loc[mask, '종목명'] = e_fund['종목명']
+            final_df = calculate_portfolio_allocation(
+                pipeline_df=pipeline_df,
+                market_status=market_status,
+                strategy_mode=strategy_mode,
+                capital=capital,
+                exchange_rate=exchange_rate
+            )
+
+    res = dict(core_res)
+    res['pipeline_df'] = pipeline_df
+    res['final_df'] = final_df
+    res['capital'] = capital
+    res['exchange_rate'] = exchange_rate
+    return res

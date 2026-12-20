@@ -37,6 +37,38 @@ def safe_print(msg: str):
         pass
 
 
+# 전 모듈 공통 기본 기준 환율 폴백 상수 (USD/KRW)
+DEFAULT_USD_KRW_RATE = 1350.0
+
+# 정적 유니버스 및 마스터 사전 기반 생존자 편향(Survivorship Bias) 한계 고지
+UNIVERSE_LIMITATIONS_NOTICE = (
+    "정적 유니버스(SP500_ALL_503_TICKERS, KOSPI_200_TICKERS, KOSDAQ_150_TICKERS) 및 "
+    "stock_names_master.json은 현재 시점의 지수 구성종목 기준이므로 상장폐지·지수 편출 종목이 "
+    "제외되는 생존자 편향(Survivorship Bias) 가능성이 존재합니다."
+)
+
+_KRX_CODE_PATTERN = re.compile(r'^\d[0-9A-Z]{5}$')
+
+
+def is_krx_ticker_code(ticker: str) -> bool:
+    """국내 상장 종목(6자리 숫자/영숫자 코드 또는 .KS/.KQ 접미사) 판별"""
+    tk = str(ticker or "").strip().upper()
+    return tk.endswith(".KS") or tk.endswith(".KQ") or bool(_KRX_CODE_PATTERN.match(tk))
+
+
+def fetch_live_exchange_rate() -> float:
+    """실시간 USD/KRW 환율 수집 (실패 시 공통 폴백 DEFAULT_USD_KRW_RATE 반환)"""
+    try:
+        krw_df = yf.Ticker("KRW=X").history(period="5d")
+        if not krw_df.empty and 'Close' in krw_df:
+            closes = krw_df['Close'].dropna()
+            if not closes.empty and float(closes.iloc[-1]) > 0:
+                return float(closes.iloc[-1])
+    except Exception:
+        pass
+    return DEFAULT_USD_KRW_RATE
+
+
 # ==========================================================================
 # 📌 1. S&P 500 공식 503개 전 종목 마스터 리스트
 # ==========================================================================
@@ -376,7 +408,7 @@ def fetch_universe_tickers(select_mode: str, raw_input_tickers: str = "") -> lis
         safe_print(f"   [마스터 가동] 🌐 글로벌 통합 전수조사 풀 (총 {len(tickers)}개 종목) 완전 가동")
 
     elif "6. 직접입력" in select_mode:
-        tickers = list(set([str(t).strip().upper() for t in raw_input_tickers.split(',') if t.strip()]))
+        tickers = list(dict.fromkeys([str(t).strip().upper() for t in raw_input_tickers.split(',') if t.strip()]))
 
     else:
         tickers = SP500_ALL_503_TICKERS
@@ -457,6 +489,61 @@ def fetch_benchmark_close(period: str = '1y') -> pd.Series:
     except Exception:
         pass
     return None
+
+
+def get_market_benchmarks(macro_data: dict = None) -> dict:
+    """
+    국장/미장 시장별 RS 계산용 벤치마크 시리즈 딕셔너리({'us', 'kospi', 'kosdaq'}) 반환
+    """
+    idx_map = (macro_data or {}).get('indices', {})
+    bm_us = fetch_benchmark_close()
+    if (bm_us is None or len(bm_us) < 30) and isinstance(idx_map.get('S&P 500'), pd.DataFrame):
+        sp_df = idx_map['S&P 500']
+        if not sp_df.empty and 'Close' in sp_df:
+            bm_us = sp_df['Close'].dropna()
+
+    bm_kospi = None
+    ks_df = idx_map.get('KOSPI')
+    if isinstance(ks_df, pd.DataFrame) and not ks_df.empty and 'Close' in ks_df:
+        bm_kospi = ks_df['Close'].dropna()
+    if bm_kospi is None or len(bm_kospi) < 30:
+        try:
+            _df = yf.Ticker('^KS11').history(period='1y')
+            if not _df.empty and 'Close' in _df:
+                bm_kospi = _df['Close'].dropna()
+        except Exception:
+            pass
+
+    bm_kosdaq = None
+    kq_df = idx_map.get('KOSDAQ')
+    if isinstance(kq_df, pd.DataFrame) and not kq_df.empty and 'Close' in kq_df:
+        bm_kosdaq = kq_df['Close'].dropna()
+    if bm_kosdaq is None or len(bm_kosdaq) < 30:
+        try:
+            _df = yf.Ticker('^KQ11').history(period='1y')
+            if not _df.empty and 'Close' in _df:
+                bm_kosdaq = _df['Close'].dropna()
+        except Exception:
+            pass
+
+    return {
+        'us': bm_us,
+        'kospi': bm_kospi if (bm_kospi is not None and len(bm_kospi) >= 30) else bm_us,
+        'kosdaq': bm_kosdaq if (bm_kosdaq is not None and len(bm_kosdaq) >= 30) else (bm_kospi if (bm_kospi is not None and len(bm_kospi) >= 30) else bm_us),
+    }
+
+
+def select_benchmark_for_ticker(ticker: str, benchmarks: dict) -> pd.Series:
+    """개별 종목 시장 소속(미국 vs 코스피 vs 코스닥)에 맞는 RS 벤치마크 선택"""
+    if not benchmarks:
+        return None
+    if is_krx_ticker_code(ticker):
+        tk_u = str(ticker or "").strip().upper()
+        bare = tk_u.replace(".KS", "").replace(".KQ", "")
+        if bare in KOSDAQ_EXACT_SET or tk_u.endswith(".KQ"):
+            return benchmarks.get('kosdaq') or benchmarks.get('kospi') or benchmarks.get('us')
+        return benchmarks.get('kospi') or benchmarks.get('us')
+    return benchmarks.get('us')
 
 
 def extract_single_stock_df(raw_data: pd.DataFrame, search_ticker: str) -> pd.DataFrame:

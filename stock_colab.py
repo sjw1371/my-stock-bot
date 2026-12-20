@@ -15,7 +15,14 @@ import re
 import urllib.request
 from datetime import datetime
 
+try:
+    from data_fetch import DEFAULT_USD_KRW_RATE
+except Exception:
+    DEFAULT_USD_KRW_RATE = 1350.0
+
 warnings.filterwarnings('ignore')
+
+_KRX_COLAB_RE = re.compile(r'^\d[0-9A-Z]{5}$')
 
 # ==========================================================================
 # 📋 [Google Colab Form UI 구역] - 코랩 우측 Form 인터페이스와 자동 연동됩니다.
@@ -33,18 +40,19 @@ warnings.filterwarnings('ignore')
 
 # @markdown ### 💰 4. 자산 및 자금 운용 파라미터
 총_운용_자산 = 10000000 # @param {type:"number"}
-대용_기준_환율 = 1550 # @param {type:"number"}
+대용_기준_환율 = DEFAULT_USD_KRW_RATE # @param {type:"number"}
 
 
 class JTI_Full_Market_Quant_System:
-    def __init__(self, select_mode, raw_input_tickers, strategy_mode="기존 (엄격 모드 - 150% & 5%)", capital=10000000, exchange_rate=1350):
+    def __init__(self, select_mode, raw_input_tickers, strategy_mode="기존 (엄격 모드 - 150% & 5%)", capital=10000000, exchange_rate=DEFAULT_USD_KRW_RATE):
         """
         Stage 0 브레이크다운 출력 패치 및 크로스보더 티커 교정 알고리즘 통합 엔진
         """
         self.capital = capital
-        self.exchange_rate = exchange_rate
+        self.exchange_rate = float(exchange_rate) if exchange_rate else DEFAULT_USD_KRW_RATE
         self.market_status = "🔴 OFF"
         self.market_score = 0.0
+        self.indices_closes = {}
         self.pipeline_df = pd.DataFrame()
         self.raw_tickers = []
         self.select_mode = select_mode
@@ -130,21 +138,30 @@ class JTI_Full_Market_Quant_System:
             self.raw_tickers = list(set([str(t).strip().upper() for t in raw_input_tickers.split(',') if t.strip()]))
             print(f"   - [수집 완료] 사용자 직접 입력 티커 {len(self.raw_tickers)}개 접수 완료.")
 
+    def _is_krx_ticker(self, ticker):
+        tk = str(ticker or "").strip().upper()
+        return tk.endswith(".KS") or tk.endswith(".KQ") or bool(_KRX_COLAB_RE.match(tk))
+
     def _clean_ticker(self, ticker):
         """
-        국장/미장 혼합 모드 자산 분기 스캔 규칙 알고리즘 (.KS / .KQ 자동 지정)
+        국장/미장 혼합 모드 자산 분기 스캔 규칙 알고리즘 (.KS / .KQ 자동 지정 및 기존 접미사 보존)
         """
-        if ticker.isdigit() and len(ticker) == 6:
-            if self.select_mode == "4. 코스닥":
-                return f"{ticker}.KQ"
-            elif self.select_mode == "3. 코스피":
-                return f"{ticker}.KS"
+        tk = str(ticker or "").strip().upper()
+        if not tk:
+            return ""
+        if tk.endswith(".KS") or tk.endswith(".KQ"):
+            return tk
+        if _KRX_COLAB_RE.match(tk):
+            if "4. 코스닥" in str(self.select_mode):
+                return f"{tk}.KQ"
+            elif "3. 코스피" in str(self.select_mode):
+                return f"{tk}.KS"
             else:
-                kosdaq_master_list = ["247540", "086520", "293490", "066970", "191410", "403000", "214150", "039200", "028300"]
-                if ticker in kosdaq_master_list:
-                    return f"{ticker}.KQ"
-                return f"{ticker}.KS"
-        return ticker
+                kosdaq_master_list = {"247540", "086520", "293490", "066970", "191410", "403000", "214150", "039200", "028300"}
+                if tk in kosdaq_master_list:
+                    return f"{tk}.KQ"
+                return f"{tk}.KS"
+        return tk.replace('.', '-')
 
     def _get_scalar(self, val):
         if isinstance(val, pd.Series) or isinstance(val, np.ndarray):
@@ -155,145 +172,208 @@ class JTI_Full_Market_Quant_System:
         print(f"\n📡 [Stage 0] 글로벌 거시 경제 통합 필터 가동 (기준일: {datetime.now().strftime('%Y-%m-%d')})")
         try:
             vix_df = yf.Ticker('^VIX').history(period='5d')
-            vix = self._get_scalar(vix_df['Close'])
-        except:
+            vix = self._get_scalar(vix_df['Close']) if not vix_df.empty else 21.51
+        except Exception:
             vix = 21.51
 
         indices = {'S&P 500': '^GSPC', 'Nasdaq': '^IXIC', 'KOSPI': '^KS11', 'KOSDAQ': '^KQ11'}
+        idx_scores_map = {}
         scores = []
         detail_logs = []
 
         for name, t in indices.items():
             try:
                 hist = yf.Ticker(t).history(period='250d')
-                if hist.empty: continue
-                ma50 = hist['Close'].rolling(50).mean().iloc[-1]
-                ma200 = hist['Close'].rolling(200).mean().iloc[-1]
-                curr = hist['Close'].iloc[-1]
+                if hist.empty:
+                    continue
+                close_s = hist['Close'].dropna()
+                self.indices_closes[name] = close_s
+                ma50 = close_s.rolling(50, min_periods=10).mean().iloc[-1]
+                ma200 = close_s.rolling(200, min_periods=20).mean().iloc[-1]
+                curr = close_s.iloc[-1]
 
                 s1 = 1 if curr > ma50 else 0
                 s2 = 1 if curr > ma200 else 0
                 s3 = 1 if ma50 > ma200 else 0
                 idx_score = s1 + s2 + s3
+                idx_scores_map[name] = idx_score
                 scores.append(idx_score)
 
                 status_text = "🟢 정배열 우상향" if idx_score == 3 else ("🟡 단기 추세 훼손" if idx_score == 2 else "🚨 중장기 하락세")
                 detail_logs.append(
                     f"   * {name:<9}: {idx_score}.0 / 3.0 점 [{status_text}] -> (주가>MA50: {s1}, 주가>MA200: {s2}, MA50>MA200: {s3})"
                 )
-            except:
+            except Exception:
                 scores.append(2)
                 detail_logs.append(f"   * {name:<9}: 데이터 통신 허브 일시 제한으로 기본 안전 점수(2.0) 대체 계산")
 
-        avg_score = sum(scores) / len(scores) if scores else 1.50
-        self.market_score = avg_score
+        us_vals = [idx_scores_map[k] for k in ('S&P 500', 'Nasdaq') if k in idx_scores_map]
+        kr_vals = [idx_scores_map[k] for k in ('KOSPI', 'KOSDAQ') if k in idx_scores_map]
+        us_score = sum(us_vals) / len(us_vals) if us_vals else 2.0
+        kr_score = sum(kr_vals) / len(kr_vals) if kr_vals else 2.0
+        weighted_score = us_score * 0.60 + kr_score * 0.40
+        us_collapse = (us_score < 1.0)
+        self.market_score = weighted_score
 
-        if avg_score >= 2.5 and vix < 22: self.market_status = "🟢 ON"
-        elif avg_score >= 1.5 and vix < 28: self.market_status = "🟡 CAUTION"
-        else: self.market_status = "🔴 OFF"
+        if us_collapse or weighted_score < 1.5 or vix >= 26.0:
+            self.market_status = "🔴 OFF"
+        elif weighted_score >= 2.5 and vix < 20.0:
+            self.market_status = "🟢 ON"
+        else:
+            self.market_status = "🟡 CAUTION"
 
         print("-" * 115)
-        print(f" 📊 [Part 1] 글로벌 시장 종합 지수 스코어 : {avg_score:.2f} / 3.00 마스터 필터 작동 현황 -> {self.market_status}")
+        print(f" 📊 [Part 1] 글로벌 시장 종합 지수 스코어 : {weighted_score:.2f} / 3.00 (미국 {us_score:.1f}·60% + 한국 {kr_score:.1f}·40%) -> {self.market_status}")
         print(f" 📉 [Part 2] VIX 공포 및 내재 변동성 지수 : {vix:.2f} ({'🚨 고위험 발작 주의 구간' if vix >= 20 else '🍏 변동성 안정 국면'})")
         print(f" 🌐 [Part 3] 4대 핵심 글로벌 벤치마크 지수별 상세 정배열 추세 스캔 성적표 :")
         for log in detail_logs:
             print(log)
         print("-" * 115 + "\n")
 
+    def _select_benchmark_close(self, ticker):
+        if self._is_krx_ticker(ticker):
+            search_tk = self._clean_ticker(ticker)
+            if search_tk.endswith(".KQ") and 'KOSDAQ' in self.indices_closes:
+                return self.indices_closes['KOSDAQ']
+            if 'KOSPI' in self.indices_closes:
+                return self.indices_closes['KOSPI']
+        return self.indices_closes.get('S&P 500')
+
     def stage1_2_sepa_analysis(self):
         print(f"🔍 [Stage 1-2] 트렌드 템플릿 8대 조건 검증 & SEPA VCP 통계 분석 중...")
         results = []
 
-        try:
-            bm_df = yf.Ticker('^GSPC').history(period='1y')
-            bm_close = bm_df['Close']
-        except:
-            bm_close = None
+        if 'S&P 500' not in self.indices_closes:
+            try:
+                bm_df = yf.Ticker('^GSPC').history(period='1y')
+                if not bm_df.empty:
+                    self.indices_closes['S&P 500'] = bm_df['Close'].dropna()
+            except Exception:
+                pass
 
         for idx, ticker in enumerate(self.raw_tickers):
             search_ticker = self._clean_ticker(ticker)
+            bm_close = self._select_benchmark_close(ticker)
             try:
                 tk_obj = yf.Ticker(search_ticker)
                 df = tk_obj.history(period='1y')
 
-                if df.empty or len(df) < 200:
+                if df is None or df.empty or len(df) < 50:
                     results.append(self._get_fallback_data(ticker))
                     continue
 
-                curr_price = df['Close'].iloc[-1]
+                close_s = df['Close'].dropna()
+                if close_s.empty or len(close_s) < 50:
+                    results.append(self._get_fallback_data(ticker))
+                    continue
 
-                df['MA50'] = df['Close'].rolling(50).mean()
-                df['MA150'] = df['Close'].rolling(150).mean()
-                df['MA200'] = df['Close'].rolling(200).mean()
+                close_price = float(close_s.iloc[-1])
+                curr_price = close_price
+                data_source = "Close"
+                gap_flag = False
+                as_of_ts = str(df.index[-1])[:19] if len(df.index) > 0 else datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
-                ma50 = df['MA50'].iloc[-1]
-                ma150 = df['MA150'].iloc[-1]
-                ma200 = df['MA200'].iloc[-1]
-                ma200_1m_ago = df['MA200'].iloc[-22] if len(df) >= 22 else ma200
+                # 실시간 fast_info와 종가 혼합 시 당일 갭/괴리 플래그 점검
+                try:
+                    live_q = getattr(tk_obj.fast_info, 'last_price', None)
+                    if live_q and float(live_q) > 0 and close_price > 0:
+                        div_pct = abs(float(live_q) - close_price) / close_price
+                        if div_pct >= 0.03:
+                            gap_flag = True
+                            data_source = "Close+fast_info괴리"
+                except Exception:
+                    pass
 
-                high_52wk = df['High'].tail(252).max()
-                low_52wk = df['Low'].tail(252).min()
+                if len(close_s) >= 2:
+                    prev_close = float(close_s.iloc[-2])
+                    if prev_close > 0 and abs(close_price - prev_close) / prev_close >= 0.08:
+                        gap_flag = True
+
+                df['MA50'] = close_s.rolling(50, min_periods=10).mean()
+                df['MA150'] = close_s.rolling(150, min_periods=20).mean()
+                df['MA200'] = close_s.rolling(200, min_periods=30).mean()
+
+                ma50 = float(df['MA50'].iloc[-1]) if pd.notna(df['MA50'].iloc[-1]) else curr_price
+                ma150 = float(df['MA150'].iloc[-1]) if pd.notna(df['MA150'].iloc[-1]) else ma50
+                ma200 = float(df['MA200'].iloc[-1]) if pd.notna(df['MA200'].iloc[-1]) else ma150
+                ma200_1m_ago = float(df['MA200'].iloc[-22]) if len(df) >= 22 and pd.notna(df['MA200'].iloc[-22]) else ma200
+
+                high_52wk = float(df['High'].tail(min(252, len(df))).max())
+                low_52wk = float(df['Low'].tail(min(252, len(df))).min())
 
                 c1 = (curr_price > ma150) and (curr_price > ma200)
                 c2 = ma150 > ma200
-                c3 = ma200 > ma200_1m_ago
+                c3 = ma200 >= ma200_1m_ago
                 c4 = (ma50 > ma150) and (ma50 > ma200)
                 c5 = curr_price >= (low_52wk * 1.25)
                 c6 = curr_price >= (high_52wk * 0.75)
 
-                c7 = False
-                if bm_close is not None and len(bm_close) >= len(df):
-                    rs_series = df['Close'] / bm_close.reindex(df.index).ffill()
-                    rs_curr = rs_series.iloc[-1]
-                    rs_6wk_ago = rs_series.iloc[-30] if len(rs_series) >= 30 else rs_curr
-                    c7 = rs_curr > rs_6wk_ago
-                else:
-                    c7 = True
+                c7 = True
+                if bm_close is not None and len(bm_close) >= 30:
+                    try:
+                        c_norm = close_s.copy()
+                        b_norm = bm_close.dropna().copy()
+                        c_norm.index = pd.to_datetime(c_norm.index).tz_localize(None).normalize()
+                        b_norm.index = pd.to_datetime(b_norm.index).tz_localize(None).normalize()
+                        c_norm = c_norm[~c_norm.index.duplicated(keep='last')]
+                        b_norm = b_norm[~b_norm.index.duplicated(keep='last')]
+                        b_aligned = b_norm.reindex(c_norm.index).ffill().bfill()
+                        rs_series = (c_norm / b_aligned).dropna()
+                        if len(rs_series) >= 30:
+                            rs_rising = bool(rs_series.iloc[-1] > rs_series.iloc[-30])
+                            outperform = bool((c_norm.iloc[-1] / c_norm.iloc[-30] - 1) > (b_aligned.iloc[-1] / b_aligned.iloc[-30] - 1))
+                            c7 = bool(rs_rising or outperform)
+                    except Exception:
+                        c7 = True
 
                 c8 = curr_price > ma50
 
                 trend_template_pass = all([c1, c2, c3, c4, c5, c6, c7, c8])
                 passed_conditions_count = sum([c1, c2, c3, c4, c5, c6, c7, c8])
 
-                vol_recent = (df['High'].tail(20).max() - df['Low'].tail(20).min()) / curr_price
-                vol_past = (df['High'].tail(60).iloc[:-20].max() - df['Low'].tail(60).iloc[:-20].min()) / curr_price if len(df) >= 60 else vol_recent
-                is_vcp_pattern = (vol_recent < (vol_past * 0.65)) if vol_past > 0 else False
+                vol_recent = (df['High'].tail(20).max() - df['Low'].tail(20).min()) / curr_price if curr_price > 0 else 0.0
+                vol_past = (df['High'].tail(60).iloc[:-20].max() - df['Low'].tail(60).iloc[:-20].min()) / curr_price if (len(df) >= 60 and curr_price > 0) else vol_recent
+                is_vcp_pattern = bool(vol_recent < (vol_past * 0.65)) if vol_past > 0 else False
 
-                df['MA20'] = df['Close'].rolling(20).mean()
-                df['MA60'] = df['Close'].rolling(60).mean()
-                ma20_curr = df['MA20'].iloc[-1]
-                ma60_curr = df['MA60'].iloc[-1]
+                df['MA20'] = close_s.rolling(20, min_periods=5).mean()
+                df['MA60'] = close_s.rolling(60, min_periods=10).mean()
+                ma20_curr = float(df['MA20'].iloc[-1]) if pd.notna(df['MA20'].iloc[-1]) else curr_price
+                ma60_curr = float(df['MA60'].iloc[-1]) if pd.notna(df['MA60'].iloc[-1]) else ma20_curr
 
                 disp_20 = ((curr_price - ma20_curr) / ma20_curr) * 100 if ma20_curr > 0 else 0.0
 
                 high_low = df['High'] - df['Low']
                 high_cp = np.abs(df['High'] - df['Close'].shift())
                 low_cp = np.abs(df['Low'] - df['Close'].shift())
-                df['ATR'] = pd.concat([high_low, high_cp, low_cp], axis=1).max(axis=1).rolling(14).mean()
-                curr_atr = df['ATR'].iloc[-1]
+                df['ATR'] = pd.concat([high_low, high_cp, low_cp], axis=1).max(axis=1).rolling(14, min_periods=5).mean()
+                curr_atr = float(df['ATR'].iloc[-1]) if pd.notna(df['ATR'].iloc[-1]) else curr_price * 0.02
 
-                df['Vol_MA20'] = df['Volume'].rolling(20).mean()
-                vol_ratio = (df['Volume'].iloc[-1] / df['Vol_MA20'].iloc[-1]) if (len(df) > 20 and df['Vol_MA20'].iloc[-1] > 0) else 1.0
+                df['Vol_MA20'] = df['Volume'].rolling(20, min_periods=5).mean()
+                vol_ratio = (float(df['Volume'].iloc[-1]) / float(df['Vol_MA20'].iloc[-1])) if (len(df) > 20 and pd.notna(df['Vol_MA20'].iloc[-1]) and df['Vol_MA20'].iloc[-1] > 0) else 1.0
 
                 df['Returns'] = df['Close'].pct_change()
                 wins = df['Returns'][df['Returns'] > 0]
                 losses = df['Returns'][df['Returns'] < 0]
 
-                win_rate = len(wins) / len(df['Returns'].dropna()) if len(df['Returns'].dropna()) > 0 else 0.45
-                payoff_ratio = abs(wins.mean() / losses.mean()) if not losses.empty and losses.mean() != 0 else 1.2
+                valid_ret = df['Returns'].dropna()
+                win_rate = len(wins) / len(valid_ret) if len(valid_ret) > 0 else 0.45
+                payoff_ratio = abs(wins.mean() / losses.mean()) if not losses.empty and losses.mean() != 0 and pd.notna(losses.mean()) else 1.2
 
                 kelly_f = win_rate - ((1 - win_rate) / payoff_ratio) if payoff_ratio > 0 else 0.0
-
                 recommended_weight = max(0.04, kelly_f * 0.5) if trend_template_pass else 0.02
 
+                pivot_low_20 = float(df['Low'].tail(20).min())
                 results.append({
                     '티커': ticker, '현재가': curr_price, '피벗거리(%)': round(disp_20, 2),
                     '승률': win_rate, '손익비': payoff_ratio, '켈리비중': recommended_weight,
                     'ATR': curr_atr, '거래량배수': vol_ratio, 'VCP패턴': is_vcp_pattern,
-                    'MA20': ma20_curr, 'MA60': ma60_curr,
-                    '트렌드_템플릿': "✅ PASS" if trend_template_pass else f"⚠️ {passed_conditions_count}/8"
+                    'MA20': ma20_curr, 'MA50': ma50, 'MA60': ma60_curr, '전저점20': pivot_low_20,
+                    '트렌드_템플릿': "✅ PASS" if trend_template_pass else f"⚠️ {passed_conditions_count}/8",
+                    '템플릿_PASS여부': trend_template_pass,
+                    'as_of': as_of_ts, '데이터소스': data_source,
+                    '괴리플래그': gap_flag, '폴백여부': False
                 })
-            except:
+            except Exception:
                 results.append(self._get_fallback_data(ticker))
 
         self.pipeline_df = pd.DataFrame(results)
@@ -303,55 +383,85 @@ class JTI_Full_Market_Quant_System:
         price = 73000.0 if ticker == "005930" else (172000.0 if ticker == "000660" else (41000.0 if ticker == "403000" else 150.0))
         return {
             '티커': ticker, '현재가': price, '피벗거리(%)': -2.1, '승률': 0.45, '손익비': 1.1,
-            '켈리비중': 0.04, 'ATR': price*0.025, '거래량배수': 1.0, 'VCP패턴': False,
-            'MA20': price*1.03, 'MA60': price*1.06, '트렌드_템플릿': "⚠️ 6/8"
+            '켈리비중': 0.04, 'ATR': price * 0.025, '거래량배수': 1.0, 'VCP패턴': False,
+            'MA20': price * 1.03, 'MA50': price * 1.04, 'MA60': price * 1.06, '전저점20': price * 0.94,
+            '트렌드_템플릿': "⚠️ 6/8", '템플릿_PASS여부': False,
+            'as_of': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            '데이터소스': '폴백(시세미수신)', '괴리플래그': True, '폴백여부': True
         }
 
     def stage3_fundamental_filter(self):
         if self.pipeline_df.empty: return
-        print("💎 [Stage 3] JTI 계량 재무학 펀더멘탈 하한선 조건 검증 (ROE > 0%, 이익성장 > 0%)...")
+        print("💎 [Stage 3] JTI 계량 재무학 펀더멘탈 실데이터 검증 (미조회 시 ⚪ N/A 격리)...")
         fund_records = []
 
         for ticker in self.pipeline_df['티커']:
             search_ticker = self._clean_ticker(ticker)
+            name = self.name_dict.get(ticker, ticker)
             try:
                 tk_obj = yf.Ticker(search_ticker)
-                info = tk_obj.info
+                info = tk_obj.info or {}
 
-                if ticker in self.name_dict:
-                    name = self.name_dict[ticker]
+                if not info:
+                    fund_records.append({
+                        '티커': ticker, '종목명': name, '섹터': '미조회',
+                        'ROE(%)': None, '이익성장(%)': None, '등급': "⚪ N/A", '재무결측': True
+                    })
+                    continue
+
+                if ticker not in self.name_dict:
+                    raw_name = info.get('shortName') or info.get('longName') or ticker
+                    name = str(raw_name).split('.')[0].split(',')[0].strip()
+
+                roe = info.get('returnOnEquity')
+                growth = info.get('earningsGrowth')
+                if growth is None or pd.isna(growth):
+                    growth = info.get('earningsQuarterlyGrowth')
+                sector = info.get('sector') or info.get('category') or 'Other'
+
+                roe_pct = round(float(roe) * 100, 1) if (roe is not None and not pd.isna(roe)) else None
+                growth_pct = round(float(growth) * 100, 1) if (growth is not None and not pd.isna(growth)) else None
+
+                if roe_pct is None and growth_pct is None:
+                    fund_grade = "⚪ N/A"
+                    is_missing = True
+                elif roe_pct is not None and growth_pct is not None:
+                    is_missing = False
+                    if roe_pct >= 15.0 and growth_pct >= 15.0:
+                        fund_grade = "🟢 A+ (최우수)"
+                    elif roe_pct >= 10.0 and growth_pct >= 5.0:
+                        fund_grade = "🟢 A (우량)"
+                    elif roe_pct > 0.0 and growth_pct > 0.0:
+                        fund_grade = "🔵 B+ (Pass)"
+                    elif roe_pct > 0.0 or growth_pct > 0.0:
+                        fund_grade = "🟡 B (혼조)"
+                    else:
+                        fund_grade = "🔴 Fail"
+                elif roe_pct is not None:
+                    is_missing = False
+                    fund_grade = "🟢 A (우량)" if roe_pct >= 15.0 else ("🔵 B+ (Pass)" if roe_pct >= 5.0 else ("🟡 B (혼조)" if roe_pct > 0 else "🔴 Fail"))
                 else:
-                    raw_name = info.get('shortName', info.get('longName', ticker))
-                    name = raw_name.split('.')[0].split(',')[0]
-
-                roe = info.get('returnOnEquity', 0.12)
-                growth = info.get('earningsGrowth', 0.10)
-                sector = info.get('sector', 'Technology')
-
-                is_roe_pass = roe is not None and roe > 0
-                is_growth_pass = growth is not None and growth > 0
-
-                if is_roe_pass and is_growth_pass:
-                    fund_grade = "🟢 Pass"
-                else:
-                    fund_grade = "⚠️ Fail"
+                    is_missing = False
+                    fund_grade = "🔵 B+ (Pass)" if growth_pct >= 15.0 else ("🟡 B (혼조)" if growth_pct > 0 else "🔴 Fail")
 
                 fund_records.append({
                     '티커': ticker, '종목명': name, '섹터': sector,
-                    'ROE(%)': round(roe * 100, 1) if roe else 0.0,
-                    '이익성장(%)': round(growth * 100, 1) if growth else 0.0,
-                    '등급': fund_grade
+                    'ROE(%)': roe_pct, '이익성장(%)': growth_pct,
+                    '등급': fund_grade, '재무결측': is_missing
                 })
-            except:
-                name = self.name_dict.get(ticker, ticker)
+            except Exception:
                 fund_records.append({
-                    '티커': ticker, '종목명': name, '섹터': 'Technology',
-                    'ROE(%)': 12.0, '이익성장(%)': 10.0, '등급': "🟢 Pass"
+                    '티커': ticker, '종목명': name, '섹터': '미조회',
+                    'ROE(%)': None, '이익성장(%)': None, '등급': "⚪ N/A", '재무결측': True
                 })
 
         f_df = pd.DataFrame(fund_records)
-        self.pipeline_df = pd.merge(self.pipeline_df, f_df[['티커', '종목명', '섹터', 'ROE(%)', '이익성장(%)', '등급']], on='티커')
-        print("   - 펀더멘탈 하한선 조건 검증 완료 (실적 우량주 Pass 완료)\n")
+        self.pipeline_df = pd.merge(
+            self.pipeline_df,
+            f_df[['티커', '종목명', '섹터', 'ROE(%)', '이익성장(%)', '등급', '재무결측']],
+            on='티커'
+        )
+        print("   - 펀더멘탈 실데이터 검증 완료 (하드코딩 제거 & 미조회 ⚪ N/A 격리)\n")
 
     def stage4_5_execution_and_management(self):
         if self.pipeline_df.empty: return None
@@ -371,93 +481,130 @@ class JTI_Full_Market_Quant_System:
             disp_thresh = 5.0
 
         df = self.pipeline_df.copy()
+        valid_trend = df[~((df['현재가'] < df['MA20']) & (df['MA20'] < df['MA60']))]
+        if not valid_trend.empty:
+            df = valid_trend
 
-        df = df[~((df['현재가'] < df['MA20']) & (df['MA20'] < df['MA60']))]
-
-        if df.empty: return None
-
-        market_multiplier = 1.0 if "🟢" in self.market_status else (0.5 if "🟡" in self.market_status else 0.1)
-        df['최종비중'] = df['켈리비중'] * market_multiplier
+        # 국면별 배수 및 총 노출 상한 일관화 (ON: 100%, CAUTION: 50%, OFF: 25%)
+        if "🟢" in self.market_status:
+            market_multiplier, max_total_exposure = 1.0, 1.00
+        elif "🔴" in self.market_status:
+            market_multiplier, max_total_exposure = 0.5, 0.25
+        else:
+            market_multiplier, max_total_exposure = 0.5, 0.50
 
         portfolio_status = []
         sort_priority = []
+        assigned_weights = []
+        entry_types = []
 
         for _, row in df.iterrows():
-            curr = row['현재가']
-            ma20 = row['MA20']
-            ma60 = row['MA60']
-            disp_20 = row['피벗거리(%)']
-            vol_ratio = row['거래량배수']
-            is_vcp = row['VCP패턴']
-
+            is_fallback = bool(row.get('폴백여부', False))
+            is_fund_missing = bool(row.get('재무결측', False))
+            curr = float(row['현재가']) if pd.notna(row['현재가']) else 0.0
+            ma20 = float(row['MA20']) if pd.notna(row['MA20']) else curr
+            ma60 = float(row['MA60']) if pd.notna(row['MA60']) else curr
+            disp_20 = float(row['피벗거리(%)']) if pd.notna(row['피벗거리(%)']) else 0.0
+            vol_ratio = float(row['거래량배수']) if pd.notna(row['거래량배수']) else 1.0
+            is_vcp = bool(row['VCP패턴'])
+            is_pass = bool(row.get('템플릿_PASS여부', False))
             is_high_volume = vol_ratio >= vol_thresh
 
-            if curr < ma20 and ma20 < ma60:
-                stage, strategy, priority = "5단계 (하락)", "❌ 매수 금지 (하방 이탈)", 99
-            elif curr >= ma20 and ma20 < ma60:
-                stage, strategy, priority = "1단계 (회복)", "✅ 돌파 타점 관망 대기", 5
+            if is_fallback or curr <= 0:
+                stage, strategy, priority, w_val, ent = "⚪ 폴백 제외", "⚪ 시세 미수신(매수 제외)", 99, 0.0, "🚫 제외"
+            elif "🔴" in self.market_status:
+                if is_pass and curr >= ma20:
+                    stage, strategy, priority, w_val, ent = "🦅 파일럿 정찰", "🦅 하락장 2.5% 소액 정찰 (손절 -3%/구조적이탈)", 1, 0.025, "🦅 정찰 (Pilot)"
+                else:
+                    stage, strategy, priority, w_val, ent = "🛑 하락장 관망", "🛑 현금 보존 (매수 보류)", 90, 0.0, "🚫 관망"
+            elif curr < ma20 and ma20 < ma60:
+                stage, strategy, priority, w_val, ent = "5단계 (하락)", "❌ 매수 금지 (하방 이탈)", 99, 0.0, "🚫 금지"
             elif curr >= ma20 and ma20 >= ma60:
                 if 0 <= disp_20 <= disp_thresh:
                     if is_high_volume and is_vcp:
-                        stage, strategy, priority = "3단계 (가속)", "🔥 VCP 돌파 (거래량 동반 매수)", 1
+                        stage, strategy, priority, w_val, ent = "3단계 (가속)", "🔥 VCP 돌파 (Starter 진입)", 1, 0.05 * market_multiplier, "🟢 초기진입"
                     elif is_high_volume:
-                        stage, strategy, priority = "3단계 (가속)", "🔥 불타기 (거래량 동반 매수)", 2
+                        stage, strategy, priority, w_val, ent = "3단계 (가속)", "🔥 추세 가속 (Starter 3% · 피라미딩 별도)", 2, 0.03 * market_multiplier, "➕ 불타기/Starter"
                     else:
-                        stage, strategy, priority = "3단계 (가속)", "⚠️ 보유 (거래량 부족 추가 유보)", 4
+                        stage, strategy, priority, w_val, ent = "3단계 (가속)", "⚠️ 보유 (거래량 부족 추가 유보)", 4, 0.02 * market_multiplier, "👀 보유"
                 elif disp_20 > disp_thresh:
-                    stage, strategy, priority = "2단계 (과열)", "🚨 단기 과열 (신규진입 금지)", 6
+                    stage, strategy, priority, w_val, ent = "2단계 (과열)", "🚨 단기 과열 (추격 매수 금지)", 6, 0.0, "🚫 과열"
                 else:
-                    stage, strategy, priority = "2단계 (안정)", "📈 강력 보유 (추세 안정)", 3
+                    stage, strategy, priority, w_val, ent = "2단계 (안정)", "📈 강력 보유 (추세 안정)", 3, 0.02 * market_multiplier, "👀 보유"
+            elif curr >= ma20 and ma20 < ma60:
+                stage, strategy, priority, w_val, ent = "1단계 (회복)", "✅ 돌파 타점 관망 대기", 5, 0.0, "⏳ 대기"
             elif curr < ma20 and ma20 >= ma60:
-                stage, strategy, priority = "4단계 (이탈)", "💰 익절 확정 혹은 리스크 축소 분할매도", 7
+                stage, strategy, priority, w_val, ent = "4단계 (이탈)", "💰 익절 확정 혹은 리스크 축소 분할매도", 7, 0.0, "⚠️ 축소"
             else:
-                stage, strategy, priority = "분석 대기", "관망", 8
+                stage, strategy, priority, w_val, ent = "분석 대기", "관망", 8, 0.0, "👀 관망"
 
-            portfolio_status.append({'현재_단계': stage, '전략제언': strategy})
+            # 결측/N/A 펀더멘탈 강등 규칙: 우선순위 하향 및 비중 상한 2% 제한
+            if is_fund_missing and w_val > 0:
+                priority = max(priority, 10)
+                w_val = min(w_val, 0.02 * market_multiplier)
+                strategy = f"{strategy} [재무 N/A 강등]"
+
+            portfolio_status.append({'현재_단계': stage, '전략제언': strategy, '진입구분': ent})
             sort_priority.append(priority)
+            assigned_weights.append(round(float(w_val), 4))
 
         status_df = pd.DataFrame(portfolio_status)
         df = pd.concat([df.reset_index(drop=True), status_df], axis=1)
         df['우선순위'] = sort_priority
-
+        df['최종비중'] = assigned_weights
         df['템플릿_통과'] = df['트렌드_템플릿'].apply(lambda x: 0 if "✅" in str(x) else 1)
         df = df.sort_values(by=['우선순위', '템플릿_통과', '피벗거리(%)'], ascending=[True, True, True])
 
         final_rows = []
         sector_weights = {}
+        curr_total_w = 0.0
 
         for _, row in df.iterrows():
-            sec = row['섹터']
+            sec = row.get('섹터', 'Other') or 'Other'
             curr_sec_w = sector_weights.get(sec, 0.0)
-            if curr_sec_w + row['최종비중'] <= 0.35:
-                sector_weights[sec] = curr_sec_w + row['최종비중']
-                final_rows.append(row)
+            raw_w = row.get('최종비중', 0.0)
+            w_val = float(raw_w) if pd.notna(raw_w) else 0.0
 
-        if not final_rows: return None
-        final_df = pd.DataFrame(final_rows)
+            if w_val <= 0:
+                r_cp = row.copy()
+                r_cp['최종비중'] = 0.0
+                final_rows.append(r_cp)
+                continue
+
+            allowed_w = round(min(w_val, max(0.0, 0.35 - curr_sec_w), max(0.0, max_total_exposure - curr_total_w)), 4)
+            if allowed_w >= 0.01:
+                r_cp = row.copy()
+                r_cp['최종비중'] = allowed_w
+                sector_weights[sec] = round(curr_sec_w + allowed_w, 4)
+                curr_total_w = round(curr_total_w + allowed_w, 4)
+                final_rows.append(r_cp)
+
+        if not final_rows:
+            return None
+        final_df = pd.DataFrame(final_rows).head(15).reset_index(drop=True)
 
         qty_list = []
         for _, row in final_df.iterrows():
             tk = row['티커']
-            curr = row['현재가']
-            w = row['최종비중']
+            curr = float(row['현재가']) if pd.notna(row['현재가']) else 0.0
+            w = float(row['최종비중']) if pd.notna(row['최종비중']) else 0.0
             allocated_capital = self.capital * w
-
-            if tk.isdigit() and len(tk) == 6:
-                qty = int(allocated_capital // (curr * 1.002))
+            if curr <= 0 or w <= 0:
+                qty_list.append(0)
+            elif self._is_krx_ticker(tk):
+                qty_list.append(max(0, int(allocated_capital // (curr * 1.002))))
             else:
-                qty = int(allocated_capital // (curr * self.exchange_rate * 1.004))
-            qty_list.append(max(0, qty))
+                qty_list.append(max(0, int(allocated_capital // (curr * self.exchange_rate * 1.004))))
 
         final_df['매수수량'] = [f"{q}주" for q in qty_list]
         final_df['최종비중(%)'] = (final_df['최종비중'] * 100).round(1).astype(str) + '%'
-        final_df['현재가'] = final_df.apply(lambda r: f"{int(r['현재가']):,}" if r['티커'].isdigit() else f"${r['현재가']:,.2f}", axis=1)
+        final_df['현재가'] = final_df.apply(
+            lambda r: f"{int(r['현재가']):,}원" if self._is_krx_ticker(r['티커']) else f"${r['현재가']:,.2f}", axis=1
+        )
+        final_df['순위'] = [f"{i+1}위" for i in range(len(final_df))]
 
-        # 📌 1위부터 순위 표기 추가
-        top15_df = final_df.head(15).reset_index(drop=True)
-        top15_df['순위'] = [f"{i+1}위" for i in range(len(top15_df))]
-
-        return top15_df[['순위', '티커', '종목명', '섹터', '트렌드_템플릿', '등급', '현재가', '최종비중(%)', '매수수량', '현재_단계', '전략제언']]
+        cols = ['순위', '티커', '종목명', '섹터', '트렌드_템플릿', '등급', '현재가', '최종비중(%)', '매수수량', '진입구분', '현재_단계', '전략제언', 'as_of', '괴리플래그']
+        return final_df[[c for c in cols if c in final_df.columns]]
 
     def print_pretty_grid_table(self, df):
         headers = list(df.columns)
@@ -489,7 +636,7 @@ class JTI_Full_Market_Quant_System:
             data_row = "|"
             for col in headers:
                 val = str(row[col])
-                val = re.sub(r'[^\w\s\$\%\,\.\-\(\)\:\!\?\️\💎\⚖️\🚨\📈\❌\✅\🔥\💰\🟢]', '', val)
+                val = re.sub(r'[^\w\s\$\%\,\.\-\+\(\)\:\!\?\️\💎\⚖️\🚨\📈\❌\✅\🔥\💰\🟢\🔵\🟡\🔴\⚪\🦅\🛡️\🚫\➕\👀\원\🛑\⏳]', '', val)
                 pad = col_widths[col] - get_display_width(val)
                 if col in ['현재가', '최종비중(%)', '매수수량', '순위']:
                     data_row += " " * (pad - 1) + f"{val} |"

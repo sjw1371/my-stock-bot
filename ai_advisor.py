@@ -14,15 +14,20 @@ import time
 import requests
 from datetime import datetime
 
+try:
+    from data_fetch import DEFAULT_USD_KRW_RATE
+except Exception:
+    DEFAULT_USD_KRW_RATE = 1350.0
+
 # 설정 파일 경로
 CONFIG_FILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai_config.json")
 
-# 지원하는 Gemini 모델 우선순위 (개인 무료 티어 기준 최신 및 고성능 모델)
+# 지원하는 공식 Gemini 모델 우선순위 (최신 무료/표준 티어 기준)
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 GEMINI_MODELS = [
-    "gemini-2.0-flash",
     "gemini-2.5-flash",
-    "gemini-1.5-flash",
-    "gemini-3.8-flash"
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
 ]
 
 QUICK_PROMPTS = [
@@ -38,8 +43,8 @@ QUICK_PROMPTS = [
     },
     {
         "icon": "🚨",
-        "title": "손절(-7%) 위험 종목 점검",
-        "prompt": "마크 미너비니의 원칙에 따라 현재 보유 종목 중 -7% 손절선에 근접했거나 50일선을 이탈하여 리스크 관리가 시급한 종목이 있는지 전수 점검해 주세요."
+        "title": "이중 손절(-7%/구조이탈) 점검",
+        "prompt": "마크 미너비니 원칙에 따라 현재 보유 종목 중 고정 -7% 손절선 또는 구조적 이탈(50일선·전저점 하회)에 먼저 도달해 리스크 관리가 시급한 종목이 있는지 전수 점검해 주세요."
     },
     {
         "icon": "🌐",
@@ -61,7 +66,7 @@ def load_ai_config() -> dict:
     """
     config = {
         "gemini_api_key": "",
-        "gemini_model": "gemini-2.0-flash",
+        "gemini_model": DEFAULT_GEMINI_MODEL,
         "use_custom_api": False
     }
 
@@ -74,6 +79,9 @@ def load_ai_config() -> dict:
         except Exception:
             pass
 
+    if config.get("gemini_model") not in GEMINI_MODELS:
+        config["gemini_model"] = DEFAULT_GEMINI_MODEL
+
     # 2. 환경변수 확인 (파일에 키가 없을 때만)
     if not config.get("gemini_api_key"):
         env_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -83,13 +91,14 @@ def load_ai_config() -> dict:
     return config
 
 
-def save_ai_config(api_key: str = "", model: str = "gemini-2.0-flash", use_custom_api: bool = False) -> bool:
+def save_ai_config(api_key: str = "", model: str = DEFAULT_GEMINI_MODEL, use_custom_api: bool = False) -> bool:
     """
     AI 설정을 ai_config.json 파일에 영구 저장합니다.
     """
+    clean_model = model.strip() if (model and model.strip() in GEMINI_MODELS) else DEFAULT_GEMINI_MODEL
     config = {
         "gemini_api_key": api_key.strip(),
-        "gemini_model": model.strip() if model else "gemini-2.0-flash",
+        "gemini_model": clean_model,
         "use_custom_api": bool(api_key.strip())
     }
     try:
@@ -98,6 +107,20 @@ def save_ai_config(api_key: str = "", model: str = "gemini-2.0-flash", use_custo
         return True
     except Exception:
         return False
+
+
+def _extract_macro_fields(macro_summary: dict = None) -> tuple:
+    """app.py와 portfolio_manager.py의 macro_summary 구조 차이를 통일해 추출"""
+    if not macro_summary or not isinstance(macro_summary, dict):
+        return 2.0, 20.5, "정상", "시장 추세 유지 중", "분할 매수로 접근"
+    meta = macro_summary.get('meta') or macro_summary.get('indices_summary', {}).get('meta', {})
+    vix_info = meta.get('vix_info', {})
+    vix_val = float(vix_info.get('value', macro_summary.get('vix', 20.5)))
+    vix_lvl = str(vix_info.get('level', '정상'))
+    market_score = float(macro_summary.get('avg_score', macro_summary.get('market_score', meta.get('avg_score', 2.0))))
+    status_desc = meta.get('market_status_desc', '시장 추세 유지 중')
+    action_guide = meta.get('market_action_guide', '분할 매수로 접근')
+    return market_score, vix_val, vix_lvl, status_desc, action_guide
 
 
 def build_portfolio_context(raw_p_data: dict, analysis: dict, macro_summary: dict = None) -> str:
@@ -113,7 +136,7 @@ def build_portfolio_context(raw_p_data: dict, analysis: dict, macro_summary: dic
     annual_div = analysis.get('total_annual_dividend_krw', 0.0)
     monthly_div = analysis.get('total_monthly_dividend_krw', 0.0)
     div_yield = analysis.get('portfolio_dividend_yield', 0.0)
-    exchange_rate = analysis.get('exchange_rate', 1430.0)
+    exchange_rate = analysis.get('exchange_rate', DEFAULT_USD_KRW_RATE)
 
     lines = []
     lines.append("=== [고객(대표님) 실시간 통합 자산 포트폴리오 데이터] ===")
@@ -139,28 +162,32 @@ def build_portfolio_context(raw_p_data: dict, analysis: dict, macro_summary: dic
         lines.append(f"* {name} [{acc.get('type', '')}]: 평가액 {eval_krw:,}원 | 순원금 {cost_krw:,}원 | 손익률 {ret_pct:+.1f}% | 현재비중 {curr_w:.1f}% (목표 {tgt_w:.0f}%, 차이 {gap:+.1f}%) -> {badge}")
 
     # 전체 보유 종목 상세 내역
-    lines.append("\n--- [보유 종목 전체 현황 (총 20여 개 종목)] ---")
+    lines.append("\n--- [보유 종목 전체 현황 (이중 손절선 및 AI 진단 포함)] ---")
     all_h = analysis.get('all_holdings_df')
     if all_h is not None and not all_h.empty:
         for _, row in all_h.iterrows():
+            stop_info = f"실효손절 {row.get('손절기준가', '-')} ({row.get('손절기준구분', '고정 -7%')})"
             lines.append(
                 f"- [{row.get('계좌')}] {row.get('종목명')}({row.get('티커')}): "
                 f"수량 {row.get('수량')} | 매수가 {row.get('매수단가')} | 현재가 {row.get('현재가')} | "
-                f"수익률 {row.get('수익률(%)')} | 평가금액 {int(row.get('평가금액(원)', 0)):,}원 | "
-                f"배당률 {row.get('배당수익률(%)')}% | AI진단: {row.get('진단상태')} ({row.get('처방내용')})"
+                f"수익률 {row.get('수익률(%)'):.1f}% | 평가금액 {int(row.get('평가금액(원)', 0)):,}원 | "
+                f"배당률 {row.get('배당수익률(%)')}% | {stop_info} | AI진단: {row.get('진단상태')} ({row.get('처방내용')})"
             )
 
     # 거시 지표 상태 (VIX, 지수)
     if macro_summary:
+        m_score, vix_val, vix_lvl, status_desc, action_guide = _extract_macro_fields(macro_summary)
+        meta = macro_summary.get('meta') or macro_summary.get('indices_summary', {}).get('meta', {})
         lines.append("\n--- [글로벌 거시 경제 및 퀀트 지표 상태] ---")
-        meta = macro_summary.get('meta', {})
-        vix_info = meta.get('vix_info', {})
-        lines.append(f"- 시장 종합 점수: {macro_summary.get('avg_score', 2.0):.2f} / 3.00")
+        lines.append(f"- 시장 종합 점수: {m_score:.2f} / 3.00")
         lines.append(f"- 미국 시장 점수: {meta.get('us_score', 2.0):.2f} / 3.00 (S&P 500, 나스닥 100)")
         lines.append(f"- 국내 시장 점수: {meta.get('kr_score', 2.0):.2f} / 3.00 (코스피, 코스닥)")
-        lines.append(f"- 실시간 VIX 공포지수: {vix_info.get('value', 21.0):.2f} (변동: {vix_info.get('change', 0.0):+.2f}, 리스크 수준: {vix_info.get('level', '정상')})")
-        lines.append(f"- 시장 상태 진단: {meta.get('market_status_desc', '시장 추세 유지 중')}")
-        lines.append(f"- 미너비니 행동 지침: {meta.get('market_action_guide', '분할 매수로 접근')}")
+        lines.append(f"- 실시간 VIX 공포지수: {vix_val:.2f} (리스크 수준: {vix_lvl})")
+        lines.append(f"- 시장 상태 진단: {status_desc}")
+        lines.append(f"- 미너비니 행동 지침: {action_guide}")
+
+    lines.append("\n--- [분석 및 백테스트 유의사항] ---")
+    lines.append("- 정적 유니버스 스캔은 상폐·편출 종목 제외로 인한 생존자 편향 가능성이 있으며, 백테스트는 종가 신호·갭다운 체결·환전/세금 마찰 한계를 감안해 보수적으로 해석합니다.")
 
     return "\n".join(lines)
 
@@ -176,13 +203,14 @@ def get_system_prompt(portfolio_context: str) -> str:
 {portfolio_context}
 
 ### [당신의 핵심 투자 철학 및 4대 행동 원칙]
-1. **철저한 리스크 관리 (Capital Preservation First)**:
+1. **철저한 이중 손절 & 리스크 관리 (Capital Preservation First)**:
    - "이익을 쫓기 전에 먼저 잃지 않는 법을 배워라." (마크 미너비니 원칙)
-   - 개별 주식(단기 퀀트 스윙)은 매수가 대비 -7% 하락 시 기계적으로 칼손절을 권고합니다.
-   - VIX 공포지수가 25 이상이거나 지수 이평선이 역배열인 경우, 신규 매수를 극도로 자제하고 현금 비중 확대를 제언합니다.
+   - 개별 주식(단기 퀀트 스윙)은 **고정 -7% 손절**과 **구조적 지지 이탈(피벗/전저점, 50일선 하회)** 중 **먼저 도달하는 쪽**을 활성 손절 기준으로 적용해 기계적으로 리스크를 차단합니다.
+   - 초기 진입은 **Starter 비중(2~5%)**으로 제한하고, 수익(+5% 이상)과 거래량이 확인된 뒤에만 별도 **피라미딩(불타기)** 조건으로 증액합니다.
+   - VIX 공포지수가 25 이상이거나 지수 이평선이 역배열인 경우, 신규 매수를 파일럿 소액(총 노출 25% 이내)으로 제한하고 현금 비중 확대를 제언합니다.
 2. **계좌별 듀얼 트랙(Dual-Track) 전략 엄수**:
    - **장기 적립 계좌 (연금저축, ISA)**: 200일선 위 우상향 추세의 글로벌 코어 지수(S&P500, 나스닥) 및 고배당 인컴(미국배당다우존스)은 절대 손절하지 않으며, 단기 조정 시 저가 분할 적립 및 배당 재투자를 권장합니다.
-   - **단기 퀀트 스윙 계좌 (일반해외, 일반국내)**: 20/50/200일선 정배열 주도주를 대상으로 VCP 피벗 초입 돌파 매수, 20일선 눌림목 지지 매수, -7% 칼손절을 엄격히 적용합니다.
+   - **단기 퀀트 스윙 계좌 (일반해외, 일반국내)**: 20/50/200일선 정배열 주도주를 대상으로 VCP 피벗 초입 돌파 매수, 20일선 눌림목 지지 매수, 고정 -7%/구조적 이탈 이중 손절을 엄격히 적용합니다.
 3. **6대 자산 팩터 올웨더 밸런스 유지**:
    - 권장 목표 비중: 글로벌 코어 지수 35%, 고배당 & 인컴 30%, 테마 & 미래혁신 15%, 퀀트 스윙 10%, 대체자산(코인) 2%, 안전 현금 8%.
    - 특정 팩터나 계좌가 과도하게 쏠리지 않도록 리밸런싱을 제언합니다.
@@ -203,7 +231,7 @@ def stream_gemini_advisor(
     user_prompt: str,
     conversation_history: list,
     portfolio_context: str,
-    preferred_model: str = "gemini-2.0-flash",
+    preferred_model: str = DEFAULT_GEMINI_MODEL,
     analysis: dict = None,
     macro_summary: dict = None
 ):
@@ -294,7 +322,7 @@ def call_gemini_advisor(
     user_prompt: str,
     conversation_history: list,
     portfolio_context: str,
-    preferred_model: str = "gemini-2.0-flash"
+    preferred_model: str = DEFAULT_GEMINI_MODEL
 ) -> str:
     """
     Google Gemini REST API 직접 호출
@@ -374,7 +402,7 @@ def run_expert_quant_advisor(user_prompt: str, analysis: dict = None, macro_summ
     annual_div = analysis.get('total_annual_dividend_krw', 0.0)
     monthly_div = analysis.get('total_monthly_dividend_krw', 0.0)
     div_yield = analysis.get('portfolio_dividend_yield', 0.0)
-    exchange_rate = analysis.get('exchange_rate', 1430.0)
+    exchange_rate = analysis.get('exchange_rate', DEFAULT_USD_KRW_RATE)
     accounts = analysis.get('account_comparison', [])
     orders = analysis.get('order_suggestions')
     all_h = analysis.get('all_holdings_df')
@@ -460,13 +488,13 @@ def run_expert_quant_advisor(user_prompt: str, analysis: dict = None, macro_summ
         return res
 
     # --------------------------------------------------------------------------
-    # 3. 마크 미너비니 손절(-7%) / 리스크 점검 / 위험 종목
+    # 3. 마크 미너비니 이중 손절(고정 -7% / 구조적 이탈) & 리스크 점검
     # --------------------------------------------------------------------------
-    elif any(k in prompt_low for k in ["손절", "위험", "미너비니", "리스크", "청산", "탈출"]):
-        res = "### 🚨 [마크 미너비니 퀀트] 리스크 관리 & -7% 손절선 전수 점검 브리핑\n\n"
+    elif any(k in prompt_low for k in ["손절", "위험", "미너비니", "리스크", "청산", "탈출", "이탈"]):
+        res = "### 🚨 [마크 미너비니 퀀트] 이중 손절(고정 -7% · 구조적 이탈) 전수 점검 브리핑\n\n"
         res += (
-            "**\"수익률 챔피언의 제1원칙: 손실을 짧게 끊어라. 큰 손실은 언제나 작은 손실을 방치했을 때 시작된다.\"**\n\n"
-            "대표님의 전체 보유 종목(국내외 주식 및 ETF)에 대해 미너비니의 -7% 하드스탑(Hard Stop) 및 추세 이탈 여부를 전수 검사했습니다.\n\n"
+            "**\"수익률 챔피언의 제1원칙: 손실을 짧게 끊어라. 고정 -7%와 구조적 지지(50일선·전저점) 중 먼저 깨지는 기준을 따른다.\"**\n\n"
+            f"대표님의 전체 보유 종목에 대해 **고정 -7% 하드스탑**과 **구조적 이탈(50일선/전저점 하회)** 중 선행 도달 기준을 전수 검사했습니다. (기준 환율: {exchange_rate:,.1f}원/USD)\n\n"
         )
 
         danger_items = []
@@ -481,32 +509,36 @@ def run_expert_quant_advisor(user_prompt: str, analysis: dict = None, macro_summ
                 tk = row.get('티커', '')
                 diag = str(row.get('진단상태', ''))
                 desc = str(row.get('처방내용', ''))
+                stop_rule = str(row.get('손절기준구분', '고정 -7%'))
+                stop_px = str(row.get('손절기준가', '-'))
+                is_dual_hit = bool(row.get('손절발동여부', False))
+                acc_type = str(row.get('계좌유형', ''))
 
-                if "손절" in diag or ret_p <= -7.0:
-                    danger_items.append((acc, name, tk, ret_p, desc))
-                elif ret_p < -3.0:
-                    warning_items.append((acc, name, tk, ret_p, desc))
+                if acc_type != "장기적립" and ("손절" in diag or is_dual_hit or ret_p <= -7.0):
+                    danger_items.append((acc, name, tk, ret_p, stop_rule, stop_px, desc))
+                elif acc_type != "장기적립" and (ret_p < -3.0 or "축소" in diag):
+                    warning_items.append((acc, name, tk, ret_p, stop_rule, stop_px, desc))
                 else:
                     safe_items.append((acc, name, tk, ret_p))
 
         if danger_items:
-            res += "#### ⚠️ [즉각 조치 필요] -7% 손절선 도달 종목\n"
-            for acc, name, tk, ret_p, desc in danger_items:
-                res += f"- **[{acc}] {name} ({tk})**: 현재 수익률 **{ret_p:+.1f}%** ➔ **{desc}**\n"
-            res += "\n> **미너비니 지침**: 단기 퀀트 스윙 계좌의 종목이라면 감정을 배제하고 기계적으로 비중을 축소하거나 청산하여 소중한 원금을 지키십시오.\n\n"
+            res += "#### ⚠️ [즉각 조치 필요] 이중 손절 기준 도달 종목 (고정 -7% 또는 구조적 이탈)\n"
+            for acc, name, tk, ret_p, stop_rule, stop_px, desc in danger_items:
+                res += f"- **[{acc}] {name} ({tk})**: 수익률 **{ret_p:+.1f}%** | 선행 기준: `{stop_rule}` ({stop_px}) ➔ **{desc}**\n"
+            res += "\n> **미너비니 지침**: 단기 퀀트 스윙 계좌 종목이 -7% 또는 50일선·전저점 지지를 먼저 이탈했다면 감정을 배제하고 즉시 비중을 축소/청산하십시오.\n\n"
         else:
-            res += "#### ✅ [안전] -7% 초과 손실 종목 없음\n"
-            res += "- 현재 단기 스윙 및 개별 종목 중 -7% 손절선에 걸린 위험 종목이 없습니다. 훌륭하게 통제되고 있습니다.\n\n"
+            res += "#### ✅ [안전] 단기 스윙 계좌 이중 손절 발동 종목 없음\n"
+            res += "- 현재 단기 스윙 계좌에서 고정 -7% 또는 50일선·전저점 구조적 이탈이 발동된 종목이 없습니다.\n\n"
 
         if warning_items:
-            res += "#### 🟡 [주의 관찰] -3% ~ -7% 조정 구간 종목\n"
-            for acc, name, tk, ret_p, desc in warning_items:
-                res += f"- **[{acc}] {name} ({tk})**: 수익률 **{ret_p:+.1f}%** (50일선 지지 여부 모니터링 필요)\n"
+            res += "#### 🟡 [주의 관찰] -3% 초과 조정 또는 구조 경계 종목\n"
+            for acc, name, tk, ret_p, stop_rule, stop_px, desc in warning_items:
+                res += f"- **[{acc}] {name} ({tk})**: 수익률 **{ret_p:+.1f}%** (활성 손절선 `{stop_rule}`: {stop_px})\n"
 
-        res += "\n#### 🛡️ 듀얼 트랙(Dual-Track) 예외 규정 재확인\n"
+        res += "\n#### 🛡️ 듀얼 트랙(Dual-Track) 및 이중 손절 규정 재확인\n"
         res += (
             "- **연금저축/ISA의 코어 지수/배당 ETF**: 200일선 우상향 자산은 일시적 시장 조정 시 손절하지 않으며, 오히려 평단가를 낮추는 분할 매수 기회로 활용합니다.\n"
-            "- **일반계좌의 개별 성장주/테마주**: -7% 손절 원칙을 1%의 타협도 없이 엄격히 적용합니다.\n"
+            "- **일반계좌의 개별 성장주/테마주**: 고정 -7%와 구조적 지지 이탈(50일선·전저점 하회) 중 먼저 도달하는 기준으로 기계적 청산 원칙을 적용합니다.\n"
         )
         return res
 
@@ -515,16 +547,7 @@ def run_expert_quant_advisor(user_prompt: str, analysis: dict = None, macro_summ
     # --------------------------------------------------------------------------
     elif any(k in prompt_low for k in ["vix", "공포", "거시", "시장", "지수", "타이밍", "국면"]):
         res = "### 🌐 [월가 수석 PB] 글로벌 거시 경제(VIX) 및 시장 국면 대응 전략\n\n"
-        
-        vix_val = 20.5
-        vix_lvl = "정상"
-        market_score = 2.1
-        if macro_summary:
-            meta = macro_summary.get('meta', {})
-            vix_info = meta.get('vix_info', {})
-            vix_val = vix_info.get('value', 20.5)
-            vix_lvl = vix_info.get('level', '정상')
-            market_score = macro_summary.get('avg_score', 2.1)
+        market_score, vix_val, vix_lvl, _, _ = _extract_macro_fields(macro_summary)
 
         res += f"- **실시간 VIX 변동성 지수**: **{vix_val:.2f}** ({vix_lvl} 국면)\n"
         res += f"- **글로벌 시장 정배열 종합 스코어**: **{market_score:.2f} / 3.00**\n"
@@ -616,12 +639,14 @@ def run_expert_quant_advisor(user_prompt: str, analysis: dict = None, macro_summ
         )
 
         res += "#### 🎯 수석 PB의 대응 가이드\n"
-        if ret_p <= -7.0 and "스윙" in str(matched_holding.get('자산분류', '')):
-            res += f"- **경고 조치**: 매수가 대비 -7% 손절 기준선에 도달했습니다. 미너비니 원칙상 추가 손실을 막기 위해 반등 시 즉시 비중 축소 또는 손절 청산을 강력 권고합니다.\n"
+        if bool(matched_holding.get('손절발동여부', False)) or (ret_p <= -7.0 and "스윙" in str(matched_holding.get('자산분류', ''))):
+            stop_rule = matched_holding.get('손절기준구분', '고정 -7%')
+            stop_px = matched_holding.get('손절기준가', '-')
+            res += f"- **경고 조치**: 이중 손절 기준(`{stop_rule}`, {stop_px})에 도달했습니다. 미너비니 원칙상 추가 손실을 막기 위해 즉시 비중 축소 또는 손절 청산을 강력 권고합니다.\n"
         elif ret_p > 10.0:
-            res += f"- **수익 보존 (Trailing Stop)**: 훌륭한 수익을 내고 계십니다! 스탑 로스 가격을 본전 이상으로 올려 수익을 확정 지으시고, 20일선 이탈 전까지는 추세를 즐기십시오.\n"
+            res += f"- **수익 보존 (Trailing Stop)**: 훌륭한 수익을 내고 계십니다! 스탑 로스 가격을 본전({matched_holding.get('본전스탑가', cost_p)}) 이상으로 올려 수익을 확정 지으시고, 20일선 이탈 전까지는 추세를 즐기십시오.\n"
         else:
-            res += f"- **포지션 유지**: 현재 정상적인 변동성 범위 내에 있습니다. 계좌의 성격([{acc}])에 맞게 목표 비중을 유지하며 정기 점검하십시오.\n"
+            res += f"- **포지션 유지**: 현재 정상적인 변동성 범위 내에 있습니다. 활성 손절선(`{matched_holding.get('손절기준구분', '고정 -7%')}`: {matched_holding.get('손절기준가', '-')})을 유지하며 계좌 성격([{acc}])에 맞게 운용하십시오.\n"
         return res
 
     # --------------------------------------------------------------------------
@@ -630,15 +655,15 @@ def run_expert_quant_advisor(user_prompt: str, analysis: dict = None, macro_summ
     res = "### 🏛️ [월가 수석 PB & 미너비니 퀀트 자문 보고서]\n\n"
     res += (
         f"대표님, 질문해 주신 **\"{user_prompt}\"** 건에 대해 현재 실시간 5대 계좌 자산 데이터 "
-        f"(총 자산 **{int(total_worth):,}원**, 순원금 **{int(cost):,}원**, 가용 현금 **{int(cash):,}원**)를 기반으로 분석한 지침입니다.\n\n"
+        f"(총 자산 **{int(total_worth):,}원**, 순원금 **{int(cost):,}원**, 가용 현금 **{int(cash):,}원**, 기준 환율 **{exchange_rate:,.1f}원/USD**)를 기반으로 분석한 지침입니다.\n\n"
     )
 
     res += "#### 📌 1. 수석 PB의 4대 투자 원칙 관점의 제언\n"
     res += (
-        "1. **철저한 손절 원칙 (Capital First)**: 어떤 상황에서도 스윙 종목의 -7% 손절 규칙을 어기지 않는 것이 장기 복리 수익률의 생명선입니다.\n"
-        "2. **계좌별 분리 운용 (Dual-Track)**: 연금저축/ISA의 코어 자산은 시간과 배당 복리를 믿고 모아가시고, 일반계좌의 스윙 종목은 추세에 따라 기계적으로 매매하십시오.\n"
+        "1. **이중 손절 원칙 (Capital First)**: 어떤 상황에서도 스윙 종목의 고정 -7% 또는 구조적 지지(50일선·전저점) 이탈 중 먼저 도달하는 손절 규칙을 엄수하십시오.\n"
+        "2. **계좌별 분리 운용 (Dual-Track)**: 연금저축/ISA의 코어 자산은 시간과 배당 복리를 믿고 모아가시고, 일반계좌의 스윙 종목은 초기진입(Starter) 후 확인 시에만 불타기(Pyramiding)로 접근하십시오.\n"
         "3. **신규 입금 시 No-Sell 리밸런싱**: 주식을 섣불리 팔지 마시고, 매월 새로 들어오는 여유 자금으로 부족한 자산군을 우선 매수하여 세금과 거래세를 아끼십시오.\n"
-        "4. **현금 비중 확보**: 전체 자산의 최소 8% 이상의 현금 버퍼를 유지해야만 급락장에서 시장의 패닉을 기회로 바꿀 수 있습니다.\n\n"
+        "4. **현금 비중 & 상관관계 분산**: 최소 8% 이상의 현금 버퍼를 유지하고, 반도체/AI/빅테크 등 고상관 테마 쏠림을 정기 점검하십시오.\n\n"
     )
 
     res += f"💡 **상세 계좌 현황**: 현재 5대 계좌 중 목표 대비 비중 조정이 필요한 계좌는 상단 '🧭 [자산 배분] 탭'에서 확인하실 수 있으며, 구체적인 종목명이나 상황을 말씀해 주시면 더욱 정밀한 1:1 맞춤 조언을 제공해 드리겠습니다."

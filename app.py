@@ -25,6 +25,8 @@ from plotly.subplots import make_subplots
 from datetime import datetime
 
 from data_fetch import (
+    DEFAULT_USD_KRW_RATE,
+    UNIVERSE_LIMITATIONS_NOTICE,
     fetch_universe_tickers,
     fetch_macro_data,
     fetch_benchmark_close,
@@ -44,14 +46,19 @@ from strategy import (
     evaluate_trend_and_sepa,
     evaluate_fundamentals,
     calculate_portfolio_allocation,
+    run_quant_scan_core,
+    finalize_quant_allocation,
     is_krx_ticker,
     parse_strategy_thresholds
 )
 from backtest import (
     run_single_stock_backtest,
     run_portfolio_historical_backtest,
-    run_future_wealth_projection
+    run_future_wealth_projection,
+    check_theme_concentration,
+    BACKTEST_LIMITATIONS_NOTICE
 )
+import portfolio_manager
 from portfolio_manager import (
     load_portfolio_data,
     save_portfolio_data,
@@ -72,10 +79,8 @@ from portfolio_manager import (
     generate_quant_pb_audit_report,
     normalize_portfolio_ticker
 )
-import importlib
-import ai_advisor
-importlib.reload(ai_advisor)
 from ai_advisor import (
+    DEFAULT_GEMINI_MODEL,
     call_gemini_advisor,
     stream_gemini_advisor,
     build_portfolio_context,
@@ -196,115 +201,19 @@ with st.sidebar:
 # 📊 시장 퀀트 파이프라인 캐싱 함수
 # ==============================================================================
 @st.cache_data(ttl=1800, show_spinner=False)
+def _cached_quant_scan_core(select_mode, raw_input_tickers, strategy_mode):
+    """capital/exchange_rate 변경 시 재다운로드되지 않도록 분리된 코어 스캔 캐시"""
+    return run_quant_scan_core(select_mode, raw_input_tickers, strategy_mode)
+
+
 def run_quant_analysis(select_mode, raw_input_tickers, strategy_mode, capital, exchange_rate):
-    tickers = fetch_universe_tickers(select_mode, raw_input_tickers)
-    macro_data = fetch_macro_data()
-    market_score, market_status, vix, detail_logs, indices_summary = evaluate_macro(macro_data)
-    bm_us = fetch_benchmark_close()
-    idx_map = macro_data.get('indices', {})
-    bm_kospi_df = idx_map.get('KOSPI', pd.DataFrame())
-    bm_kosdaq_df = idx_map.get('KOSDAQ', pd.DataFrame())
-    bm_kospi = bm_kospi_df['Close'].dropna() if (bm_kospi_df is not None and not bm_kospi_df.empty and 'Close' in bm_kospi_df) else bm_us
-    bm_kosdaq = bm_kosdaq_df['Close'].dropna() if (bm_kosdaq_df is not None and not bm_kosdaq_df.empty and 'Close' in bm_kosdaq_df) else bm_kospi
-
-    stock_dfs = fetch_all_stock_history_batch(tickers, select_mode=select_mode, period='1y')
-
-    pipeline_records = []
-    for ticker in tickers:
-        df = stock_dfs.get(ticker, pd.DataFrame())
-        if is_krx_ticker(ticker):
-            bare_tk = str(ticker).strip().upper().replace(".KS", "").replace(".KQ", "")
-            bm_for_tk = bm_kosdaq if (bare_tk in KOSDAQ_EXACT_SET or str(ticker).upper().endswith(".KQ")) else bm_kospi
-            if bm_for_tk is None or len(bm_for_tk) < 30:
-                bm_for_tk = bm_us
-        else:
-            bm_for_tk = bm_us
-        sepa_res = evaluate_trend_and_sepa(ticker, df, bm_for_tk, strategy_mode=strategy_mode)
-        pipeline_records.append(sepa_res)
-
-    pipeline_df = pd.DataFrame(pipeline_records)
-
-    # 상위 기술적 후보군(전체 45개 이하 전수 / 초과 시 상위 50개)만 병렬 실시간 펀더멘탈 고속 조회
-    all_pipe_tickers = pipeline_df['티커'].tolist()
-    if len(all_pipe_tickers) <= 45:
-        cand_tickers = all_pipe_tickers
-    else:
-        rank_df = pipeline_df.copy()
-        rank_df['_above_ma20'] = rank_df['현재가'] >= rank_df['MA20']
-        rank_df['_above_ma60'] = rank_df['현재가'] >= rank_df['MA60']
-        rank_df['_abs_disp'] = rank_df['피벗거리(%)'].abs()
-        rank_df = rank_df.sort_values(
-            by=['템플릿_PASS여부', 'VCP패턴', '_above_ma20', '_above_ma60', '템플릿_통과수', '_abs_disp'],
-            ascending=[False, False, False, False, False, True]
-        )
-        cand_tickers = rank_df['티커'].head(50).tolist()
-
-    live_fund_map = fetch_fundamentals_map(cand_tickers, select_mode=select_mode, max_workers=12)
-
-    fund_records = []
-    for ticker in all_pipe_tickers:
-        f_data = live_fund_map.get(ticker) or fetch_fundamental_data(ticker, select_mode=select_mode, fetch_live=False)
-        e_fund = evaluate_fundamentals(f_data)
-        fund_records.append(e_fund)
-
-    fund_df = pd.DataFrame(fund_records)
-    pipeline_df = pd.merge(
-        pipeline_df,
-        fund_df[['티커', '종목명', '섹터', 'ROE(%)', '이익성장(%)', '등급', '실제조회']],
-        on='티커'
-    )
-
-    # 종목명이 누락되었거나 티커와 동일한 경우를 위한 최종 안전 보정 (100% 한글/정식명 보장)
-    if '종목명' in pipeline_df.columns:
-        pipeline_df['종목명'] = pipeline_df.apply(
-            lambda r: get_stock_name(r['티커']) if (pd.isna(r['종목명']) or str(r['종목명']).strip() == str(r['티커']).strip()) else r['종목명'],
-            axis=1
-        )
-
-    final_df = calculate_portfolio_allocation(
-        pipeline_df=pipeline_df,
-        market_status=market_status,
+    core_res = _cached_quant_scan_core(select_mode, raw_input_tickers, strategy_mode)
+    return finalize_quant_allocation(
+        core_res=core_res,
         strategy_mode=strategy_mode,
         capital=capital,
         exchange_rate=exchange_rate
     )
-
-    # 최종 추천 종목 중 펀더멘탈 미조회 종목이 남아있다면 보완 조회 후 최종 재정렬
-    if final_df is not None and not final_df.empty and '실제조회' in final_df.columns:
-        missing_tks = final_df.loc[final_df['실제조회'] == False, '티커'].tolist()
-        if missing_tks:
-            extra_map = fetch_fundamentals_map(missing_tks, select_mode=select_mode, max_workers=10)
-            for tk, f_data in extra_map.items():
-                e_fund = evaluate_fundamentals(f_data)
-                mask = pipeline_df['티커'] == tk
-                for col in ['섹터', 'ROE(%)', '이익성장(%)', '등급', '실제조회']:
-                    pipeline_df.loc[mask, col] = e_fund[col]
-                if pd.notna(e_fund.get('종목명')) and str(e_fund['종목명']).strip() != str(tk).strip():
-                    cur_nm = pipeline_df.loc[mask, '종목명'].iloc[0]
-                    if pd.isna(cur_nm) or str(cur_nm).strip() == str(tk).strip():
-                        pipeline_df.loc[mask, '종목명'] = e_fund['종목명']
-            final_df = calculate_portfolio_allocation(
-                pipeline_df=pipeline_df,
-                market_status=market_status,
-                strategy_mode=strategy_mode,
-                capital=capital,
-                exchange_rate=exchange_rate
-            )
-
-    return {
-        'select_mode': select_mode,
-        'raw_input_tickers': raw_input_tickers,
-        'strategy_mode': strategy_mode,
-        'tickers': tickers,
-        'market_score': market_score,
-        'market_status': market_status,
-        'vix': vix,
-        'detail_logs': detail_logs,
-        'indices_summary': indices_summary,
-        'pipeline_df': pipeline_df,
-        'final_df': final_df,
-        'stock_dfs': stock_dfs
-    }
 
 
 # ==============================================================================
@@ -326,13 +235,8 @@ tab_my_account, tab_allocator, tab_scanner, tab_backtest, tab_ai_advisor = st.ta
 # 탭 1: [내 계좌] 실시간 종합 관리 & AI 맞춤 진단
 # ==============================================================================
 with tab_my_account:
-    # 1. 포트폴리오 모듈 및 데이터 핫 리로드 (최신 코드 및 데이터 즉시 동기화)
-    import importlib
-    import portfolio_manager
-    importlib.reload(portfolio_manager)
-    
-    raw_p_data = portfolio_manager.load_portfolio_data()
-    my_analysis = portfolio_manager.analyze_my_portfolio(raw_p_data)
+    raw_p_data = load_portfolio_data()
+    my_analysis = analyze_my_portfolio(raw_p_data)
 
     # --------------------------------------------------------------------------
     # 🌟 1. 전체 계좌 종합 성적표 메트릭
@@ -481,9 +385,9 @@ with tab_my_account:
         al_c1, al_c2, al_c3 = st.columns(3)
         with al_c1:
             if danger_cnt > 0:
-                st.error(f"🚨 **[긴급 손절 권고] {danger_cnt}개 종목**이 -7% 손절선에 도달했습니다! 아래 표의 실행 단가로 즉시 시장가/지정가 매도하여 원금을 방어하십시오.")
+                st.error(f"🚨 **[이중 손절 경보] {danger_cnt}개 종목**이 고정 -7% 또는 구조적 이탈(50일선·전저점)에 도달했습니다! 아래 실행 단가로 즉시 리스크를 차단하십시오.")
             else:
-                st.success("🛡️ **[손절 위험 없음]** 현재 -7% 손절 기준선에 도달한 위험 종목이 0개입니다. 원금 방어가 완벽히 작동 중입니다.")
+                st.success("🛡️ **[이중 손절 안전]** 현재 고정 -7% 및 구조적 이탈 기준에 도달한 위험 종목이 0개입니다.")
         with al_c2:
             if stop_cnt > 0:
                 st.info(f"💰 **[수익 확정 / 스탑 상향] {stop_cnt}개 종목**이 +10% 이상 수익권에 도달했습니다! 스탑로스를 본전가로 상향하여 무손실 트레이드로 잠그십시오.")
@@ -493,7 +397,7 @@ with tab_my_account:
             st.metric("🌱 연간 총 배당 파이프라인", f"{int(my_analysis.get('total_annual_dividend_krw', 0)):,}원", delta="배당금 100% DRIP 재투자 권장")
 
         disp_df = all_h_df[[
-            '계좌', '계좌유형', '종목명', '수량', '매수단가', '현재가', '수익률(%)', '평가금액(원)', '배당수익률(%)', '연간예상배당(원)', '실행단가', '진단상태', '처방내용', '통화'
+            '계좌', '계좌유형', '종목명', '수량', '매수단가', '현재가', '수익률(%)', '평가금액(원)', '배당수익률(%)', '연간예상배당(원)', '손절기준가', '손절기준구분', '실행단가', '진단상태', '처방내용', '통화'
         ]].copy()
 
         disp_df['수량'] = disp_df['수량'].apply(lambda x: f"{x:.8f}".rstrip('0').rstrip('.') if x < 1 else (f"{x:.2f}".rstrip('0').rstrip('.') if isinstance(x, float) and not x.is_integer() else f"{int(x)}"))
@@ -503,9 +407,10 @@ with tab_my_account:
         disp_df['평가금액'] = disp_df['평가금액(원)'].apply(lambda x: f"{int(x):,}원")
         disp_df['배당률'] = disp_df['배당수익률(%)'].apply(lambda x: f"{x:.2f}%" if x > 0 else "-")
         disp_df['연간배당금'] = disp_df['연간예상배당(원)'].apply(lambda x: f"{int(x):,}원" if x > 0 else "-")
+        disp_df['활성손절선'] = disp_df.apply(lambda r: f"{r['손절기준가']} ({r['손절기준구분']})", axis=1)
 
         st.dataframe(
-            disp_df[['계좌', '종목명', '수량', '매수단가', '현재가', '수익률(%)', '평가금액', '배당률', '실행단가', '진단상태', '처방내용']],
+            disp_df[['계좌', '종목명', '수량', '매수단가', '현재가', '수익률(%)', '평가금액', '배당률', '활성손절선', '실행단가', '진단상태', '처방내용']],
             use_container_width=True,
             hide_index=True,
             column_config={
@@ -517,6 +422,7 @@ with tab_my_account:
                 "수익률(%)": st.column_config.TextColumn("수익률", width="small"),
                 "평가금액": st.column_config.TextColumn("평가금액", width="medium"),
                 "배당률": st.column_config.TextColumn("배당률", width="small"),
+                "활성손절선": st.column_config.TextColumn("🛡️ 이중손절 기준", width="medium", help="고정 -7%와 구조적 이탈(50일선·전저점) 중 먼저 도달하는 활성 기준선"),
                 "실행단가": st.column_config.TextColumn("🎯 실행 트리거가", width="medium", help="손절 실행가 / 본전 스탑가 / 1차 목표가 등 실제 HTS에 걸어둘 가격"),
                 "진단상태": st.column_config.TextColumn("AI 진단 뱃지", width="medium"),
                 "처방내용": st.column_config.TextColumn("강력 처방 및 실전 행동 지침", width="large")
@@ -618,7 +524,7 @@ with tab_my_account:
                 "🌱 글로벌 코어 지수", "💰 고배당 & 인컴", "🤖 테마 & 미래혁신",
                 "🚀 퀀트 스윙 & 모멘텀", "🪙 대체자산 (코인)", "💵 안전 현금"
             ]
-            _ex_rate = float(my_analysis.get('exchange_rate', 1350.0))
+            _ex_rate = float(my_analysis.get('exchange_rate', DEFAULT_USD_KRW_RATE))
 
             # --- [탭 1] 전 계좌 종목 통합 점검 ---
             with acc_tabs[0]:
@@ -844,13 +750,8 @@ with tab_my_account:
 # 탭 2: [자산 배분] Dual-Lens 스마트 포트폴리오 빌더 & What-If 시뮬레이터 (Institutional PB Grade)
 # ==============================================================================
 with tab_allocator:
-    # 1. 포트폴리오 모듈 및 데이터 핫 리로드 (최신 코드 및 데이터 즉시 동기화)
-    import importlib
-    import portfolio_manager
-    importlib.reload(portfolio_manager)
-    
-    raw_p_data = portfolio_manager.load_portfolio_data()
-    my_analysis = portfolio_manager.analyze_my_portfolio(raw_p_data)
+    raw_p_data = load_portfolio_data()
+    my_analysis = analyze_my_portfolio(raw_p_data)
     total_equity = my_analysis['total_net_worth']
 
     st.markdown('<div style="font-size: 1.6rem; font-weight: 700; color: #1E3A8A; margin-bottom: 4px;">🧭 Dual-Lens 스마트 자산 배분 & 포트폴리오 빌더</div>', unsafe_allow_html=True)
@@ -1088,6 +989,13 @@ with tab_allocator:
                 f"{quant_res['growth_ratio']}% : {quant_res['income_ratio']}%",
                 delta="성장형 우위" if quant_res['growth_ratio'] > quant_res['income_ratio'] else "인컴 우위"
             )
+
+        _sim_norm = quant_res.get('normalized_weights', {})
+        _theme_warn = check_theme_concentration(_sim_norm, holdings_df=my_analysis.get('all_holdings_df'))
+        if _theme_warn.get('is_concentrated'):
+            st.warning(f"⚠️ **고상관 테마/기술주 쏠림 경보 ({_theme_warn.get('level')})**: {_theme_warn.get('message')}")
+        else:
+            st.info(f"🛡️ **상관관계 분산 점검 ({_theme_warn.get('level')})**: {_theme_warn.get('message')}")
 
         # 도넛 차트 비교 (현재 vs 시뮬레이션 목표)
         ch_c1, ch_c2 = st.columns(2)
@@ -1420,7 +1328,6 @@ with tab_allocator:
 
         if st.button("💬 이 자산 배분 모델로 전담 AI PB 심층 1:1 자문 시작", type="primary", use_container_width=True):
             st.session_state["pending_ai_prompt"] = ai_review_prompt
-            st.success("🎉 전담 AI PB에게 자문 요청이 접수되었습니다! 상단 5번째 탭 [💬 AI 전담 PB]로 이동하시면 수석 PB의 브리핑이 시작됩니다.")
             st.success("🎉 전담 AI PB에게 자문 요청이 접수되었습니다! 상단 5번째 탭 [💬 AI 전담 PB]로 이동하시면 수석 PB의 정밀 검토 브리핑이 시작됩니다.")
             st.info("💡 위 상단 탭에서 **'💬 [AI 전담 PB] 1:1 주식 자문'** 탭을 클릭해 보세요!")
 
@@ -1599,13 +1506,15 @@ with tab_scanner:
         final_df = results['final_df']
 
         if final_df is not None and not final_df.empty:
-            display_columns = [
+            base_cols = [
                 '순위', '티커', '종목명', '섹터', '트렌드_템플릿', '등급', '현재가_표기',
-                '최종비중(%)', '매수수량', '현재_단계', '전략제언'
+                '최종비중(%)', '매수수량', '진입구분', '피라미딩_조건', '현재_단계', '전략제언'
             ]
+            display_columns = [c for c in base_cols if c in final_df.columns]
             show_table = final_df[display_columns].rename(columns={
                 '현재가_표기': '현재가',
-                '등급': '재무등급'
+                '등급': '재무등급',
+                '피라미딩_조건': '피라미딩(불타기)'
             })
 
             st.dataframe(
@@ -1620,12 +1529,15 @@ with tab_scanner:
                     "트렌드_템플릿": st.column_config.TextColumn("트렌드 템플릿", width="small"),
                     "재무등급": st.column_config.TextColumn("재무 등급", width="small"),
                     "현재가": st.column_config.TextColumn("현재가", width="medium"),
-                    "최종비중(%)": st.column_config.TextColumn("권장 비중", width="small"),
+                    "최종비중(%)": st.column_config.TextColumn("Starter 비중", width="small", help="최초 진입(Starter) 기준 권장 비중"),
                     "매수수량": st.column_config.TextColumn("추천 수량", width="small"),
+                    "진입구분": st.column_config.TextColumn("진입 구분", width="medium"),
+                    "피라미딩(불타기)": st.column_config.TextColumn("피라미딩 조건", width="medium"),
                     "현재_단계": st.column_config.TextColumn("현재 단계", width="medium"),
                     "전략제언": st.column_config.TextColumn("매매 신호 및 제언", width="large"),
                 }
             )
+            st.caption(f"ℹ️ **유니버스·생존자 편향 고지**: {UNIVERSE_LIMITATIONS_NOTICE}")
 
             st.markdown("---")
             st.subheader("🔍 개별 종목 심층 캔들스틱 & 미너비니 지표 뷰어")
@@ -1673,8 +1585,11 @@ with tab_scanner:
                     </div>
                     <div style="margin-top: 8px; font-size: 0.92rem; color: #334155;">
                         💡 <b>전략 행동 제언</b>: <span style="color: #2563EB; font-weight: 700;">{stock_row.get('전략제언', '보유')}</span> &nbsp;|&nbsp; 
-                        <b>권장 비중</b>: <b>{stock_row.get('최종비중(%)', '4.0%')}</b> ({stock_row.get('매수수량', '0주')}) &nbsp;|&nbsp;
+                        <b>Starter 비중</b>: <b>{stock_row.get('최종비중(%)', '4.0%')}</b> ({stock_row.get('매수수량', '0주')}, {stock_row.get('진입구분', '초기진입')}) &nbsp;|&nbsp;
                         <b>재무 등급</b>: <b>{grade_disp}</b> (ROE: {roe_disp}, 이익성장: {gr_disp})
+                    </div>
+                    <div style="margin-top: 4px; font-size: 0.84rem; color: #475569;">
+                        ➕ <b>피라미딩(불타기) 조건</b>: {stock_row.get('피라미딩_조건', '돌파 확인 후 증액')}
                     </div>
                 </div>
                 """, unsafe_allow_html=True)
@@ -1727,16 +1642,21 @@ with tab_scanner:
 
                 curr_px = float(stock_row.get('현재가', 100.0))
                 is_pilot_stage = "차기 10배" in str(stock_row.get('현재_단계', ''))
-                stop_label = "🛡️ 파일럿 정찰 손절선 (-3%)" if is_pilot_stage else "🛡️ 안전 버퍼 손절선 (-7%)"
-                stop_price = curr_px * 0.97 if is_pilot_stage else float(stock_row.get('손절라인', curr_px * 0.93))
+                stop_rule_tag = str(stock_row.get('손절기준구분', '고정 -7%'))
+                stop_label = "🛡️ 파일럿 정찰 손절선 (-3%)" if is_pilot_stage else f"🛡️ 이중 손절선 ({stop_rule_tag})"
+                stop_price = curr_px * 0.97 if is_pilot_stage else float(stock_row.get('실효손절가', stock_row.get('손절라인', curr_px * 0.93)))
+                fixed_p_ref = float(stock_row.get('고정손절가', curr_px * 0.93))
+                struct_p_ref = float(stock_row.get('구조적손절가', 0.0))
                 stop_str = f"{int(stop_price):,}원" if is_krx_ticker(selected_ticker) else f"${stop_price:,.2f}"
+                fixed_str = f"{int(fixed_p_ref):,}원" if is_krx_ticker(selected_ticker) else f"${fixed_p_ref:,.2f}"
+                struct_str = (f"{int(struct_p_ref):,}원" if is_krx_ticker(selected_ticker) else f"${struct_p_ref:,.2f}") if struct_p_ref > 0 else "-"
                 with v4:
                     win_pct = int(stock_row.get('승률', 0.45) * 100)
                     payoff = stock_row.get('손익비', 1.2)
                     st.metric(
                         label=stop_label,
                         value=stop_str,
-                        delta=f"승률 {win_pct}% (손익비 {payoff:.1f})",
+                        delta=f"고정 {fixed_str} / 구조 {struct_str} | 승률 {win_pct}%({payoff:.1f})",
                         delta_color="inverse"
                     )
 
@@ -1928,6 +1848,21 @@ with tab_backtest:
                 "🪙 대체자산 (코인)": 0.02, "💵 안전 현금": 0.08
             }
 
+        p_opt1, p_opt2 = st.columns([1.2, 2.0])
+        with p_opt1:
+            p_rebal_freq = st.selectbox(
+                "리밸런싱 주기",
+                options=["매월", "분기", "연간", "리밸런싱 없음"],
+                index=0,
+                key="p_rebal_freq"
+            )
+        with p_opt2:
+            p_friction_opt = st.checkbox(
+                "📉 보수적 시나리오 적용 (리밸런싱 매매·환전 마찰 0.35% + 배당소득세 15.4% 차감)",
+                value=False,
+                key="p_friction_opt"
+            )
+
         p_run_btn = st.button("🚀 포트폴리오 백테스트 실행", type="primary", use_container_width=True, key="p_run_btn")
 
         cached_port = st.session_state.get('port_bt_cache')
@@ -1937,6 +1872,8 @@ with tab_backtest:
             and 'hist_chart_df' in cached_port
             and 'yearly_records' in cached_port
             and 'cagr' in cached_port
+            and cached_port.get('rebalance_freq') == p_rebal_freq
+            and cached_port.get('apply_friction_conservative') == p_friction_opt
         )
 
         if p_run_btn or not is_port_valid:
@@ -1944,7 +1881,9 @@ with tab_backtest:
                 new_port_res = run_portfolio_historical_backtest(
                     initial_capital=p_initial_cap,
                     period=p_period,
-                    category_weights=calc_weights
+                    category_weights=calc_weights,
+                    rebalance_freq=p_rebal_freq,
+                    apply_friction_conservative=p_friction_opt
                 )
                 if new_port_res is not None:
                     st.session_state['port_bt_cache'] = new_port_res
@@ -1954,7 +1893,10 @@ with tab_backtest:
         p_res = st.session_state.get('port_bt_cache')
 
         if p_res and isinstance(p_res, dict):
-            st.markdown(f"### 🏆 포트폴리오 성과 분석 성적표 [검증 기간: 최근 {p_res.get('years', 5)}년]")
+            tw = p_res.get('theme_warning') or check_theme_concentration(calc_weights)
+            if tw.get('is_concentrated'):
+                st.warning(f"⚠️ **고상관 테마 쏠림 경고 ({tw.get('level')})**: {tw.get('message')}")
+            st.markdown(f"### 🏆 포트폴리오 성과 분석 성적표 [기간: 최근 {p_res.get('years', 5)}년 | 리밸런싱: {p_res.get('rebalance_freq', '매월')}]")
             pm1, pm2, pm3, pm4, pm5 = st.columns(5)
             with pm1:
                 st.metric(
@@ -2013,6 +1955,7 @@ with tab_backtest:
             if yearly_records:
                 st.markdown("#### 📅 연도별 성과 비교 성적표")
                 st.dataframe(pd.DataFrame(yearly_records), use_container_width=True, hide_index=True)
+            st.caption(f"ℹ️ {p_res.get('limitations_notice', BACKTEST_LIMITATIONS_NOTICE)}")
         else:
             st.info("💡 포트폴리오 백테스트 데이터를 불러오는 중이거나 데이터가 없습니다. 상단의 '🚀 포트폴리오 백테스트 실행' 버튼을 눌러주세요.")
 
@@ -2033,11 +1976,13 @@ with tab_backtest:
         with f_c4:
             fut_div_est = st.slider("연 예상 배당수익률 (%)", min_value=0.0, max_value=12.0, value=3.2, step=0.1, key="fut_div_est")
 
-        f_sub1, f_sub2 = st.columns([1.5, 2.5])
+        f_sub1, f_sub2, f_sub3 = st.columns([1.3, 1.5, 1.5])
         with f_sub1:
             fut_years_cnt = st.select_slider("시뮬레이션 목표 기간 (년)", options=[3, 5, 7, 10, 15, 20, 25, 30], value=10, key="fut_years_cnt")
         with f_sub2:
             fut_reinvest_opt = st.checkbox("🔄 수령 배당금 전액 자동 재투자 (복리 스노우볼 극대화)", value=True, key="fut_reinvest_opt")
+        with f_sub3:
+            fut_conservative_opt = st.checkbox("📉 보수적 시나리오 (연 성장 -2.0%p & 배당세 15.4% 반영)", value=False, key="fut_conservative_opt")
 
         fut_calc_btn = st.button("🌱 미래 복리 자산 시뮬레이션 계산", type="primary", use_container_width=True, key="fut_calc_btn")
 
@@ -2048,17 +1993,21 @@ with tab_backtest:
             and 'proj_df' in cached_fut
             and 'yearly_summary' in cached_fut
             and 'final_wealth' in cached_fut
+            and cached_fut.get('conservative_flag') == fut_conservative_opt
         )
 
         if fut_calc_btn or not is_fut_valid:
-            st.session_state['fut_proj_cache'] = run_future_wealth_projection(
+            _fut_res = run_future_wealth_projection(
                 initial_capital=fut_init_cap,
                 monthly_contribution=fut_monthly_save,
                 annual_growth_rate=fut_cagr_est,
                 annual_dividend_yield=fut_div_est,
                 years=fut_years_cnt,
-                reinvest_dividend=fut_reinvest_opt
+                reinvest_dividend=fut_reinvest_opt,
+                conservative_mode=fut_conservative_opt
             )
+            _fut_res['conservative_flag'] = fut_conservative_opt
+            st.session_state['fut_proj_cache'] = _fut_res
 
         f_res = st.session_state.get('fut_proj_cache')
 
@@ -2067,6 +2016,8 @@ with tab_backtest:
             tot_p = f_res.get('total_principal', 1)
             tot_prof = f_res.get('total_profit', 0)
             st.markdown(f"### 🎯 {fut_years_cnt}년 후 미래 자산 & 월 배당금 달성 예측")
+            if f_res.get('assumptions_note'):
+                st.caption(f"ℹ️ {f_res['assumptions_note']}")
             fm1, fm2, fm3, fm4 = st.columns(4)
             with fm1:
                 st.metric(
@@ -2162,6 +2113,7 @@ with tab_backtest:
         with bt_col4:
             bt_capital_bt = st.number_input("시뮬레이션 초기 자산 (원)", min_value=1000000, max_value=1000000000, value=10000000, step=1000000, key="bt_single_cap")
 
+        bt_atr_opt = st.checkbox("📐 ATR 1% 리스크 예산 사이징 적용 (1회 손절 시 계좌 리스크 1% 제한)", value=False, key="bt_atr_opt")
         bt_run_btn = st.button("🚀 종목 백테스트 실행하기", type="primary", use_container_width=True, key="bt_single_run")
 
         cached_res = st.session_state.get('bt_result')
@@ -2173,6 +2125,7 @@ with tab_backtest:
             and 'cagr' in cached_res
             and cached_res.get('ticker') == bt_ticker
             and cached_res.get('period') == bt_period
+            and cached_res.get('use_atr_sizing') == bt_atr_opt
         )
 
         if bt_run_btn or not is_cache_valid:
@@ -2181,7 +2134,8 @@ with tab_backtest:
                     ticker=bt_ticker,
                     period=bt_period,
                     initial_capital=bt_capital_bt,
-                    stop_loss_pct=abs(bt_stop_loss)
+                    stop_loss_pct=abs(bt_stop_loss),
+                    use_atr_sizing=bt_atr_opt
                 )
                 if new_res is not None:
                     st.session_state['bt_result'] = new_res
@@ -2273,6 +2227,12 @@ with tab_backtest:
                     template="plotly_white"
                 )
                 st.plotly_chart(fig_dd, use_container_width=True)
+
+            t_logs = bt_res.get('trade_logs', [])
+            if t_logs:
+                st.markdown(f"#### 🧾 매매 체결 이력 (갭다운 손절 {bt_res.get('gap_stop_count', 0)}건 포함 · 익절 기준: {bt_res.get('take_profit_rule', '+15% 후 20선 이탈')})")
+                st.dataframe(pd.DataFrame(t_logs), use_container_width=True, hide_index=True)
+            st.caption(f"ℹ️ {bt_res.get('limitations_notice', BACKTEST_LIMITATIONS_NOTICE)}")
         else:
             st.info("💡 과거 시세를 불러오는 중이거나 데이터가 없습니다. 상단의 '🚀 종목 백테스트 실행하기' 버튼을 눌러주세요.")
 
@@ -2281,15 +2241,8 @@ with tab_backtest:
 # 탭 5: [AI 전담 PB] 1:1 주식 자문 & 자산 증식 상담소
 # ==============================================================================
 with tab_ai_advisor:
-    # 1. 포트폴리오 데이터 핫 리로드 (최신 코드 및 데이터 즉시 동기화)
-    import importlib
-    import portfolio_manager
-    importlib.reload(portfolio_manager)
-    import ai_advisor
-    importlib.reload(ai_advisor)
-    
-    raw_p_data = portfolio_manager.load_portfolio_data()
-    my_analysis = portfolio_manager.analyze_my_portfolio(raw_p_data)
+    raw_p_data = load_portfolio_data()
+    my_analysis = analyze_my_portfolio(raw_p_data)
     
     # 거시 시장 지표 캐싱 수집 (VIX 및 4대 지수 이평선)
     macro_summary = {}
@@ -2317,14 +2270,14 @@ with tab_ai_advisor:
     if "gemini_api_key" not in st.session_state:
         st.session_state["gemini_api_key"] = saved_ai_cfg.get("gemini_api_key", "")
     if "gemini_model" not in st.session_state:
-        st.session_state["gemini_model"] = saved_ai_cfg.get("gemini_model", "gemini-2.0-flash")
+        st.session_state["gemini_model"] = saved_ai_cfg.get("gemini_model", DEFAULT_GEMINI_MODEL)
     if "pending_ai_prompt" not in st.session_state:
         st.session_state["pending_ai_prompt"] = None
 
     # 헤더
     st.markdown("### 💬 월가 수석 PB & 마크 미너비니 퀀트 자문관")
     st.markdown(
-        "대표님의 **실시간 5대 계좌(자산 3,800여만 원, 순투입 4,030만 원)**, **보유 20여 개 종목**, "
+        "대표님의 **실시간 5대 계좌**, **보유 종목 이중 손절선(고정 -7%/구조적이탈)**, "
         "계좌별 예수금, 그리고 **실시간 거시 시장 지표(VIX/4대 지수 정배열)**를 100% 숙지한 최정예 1:1 전담 AI 금융 PB입니다."
     )
 
@@ -2335,7 +2288,7 @@ with tab_ai_advisor:
     cost_basis = my_analysis.get('total_cost_basis', 0.0)
     pnl_val = my_analysis.get('total_pnl_krw', 0.0)
     ret_pct = my_analysis.get('total_return_pct', 0.0)
-    total_cash_val = my_analysis.get('total_cash', 0.0)
+    total_cash_val = my_analysis.get('total_cash_krw', my_analysis.get('total_cash', 0.0))
     vix_val_disp = macro_summary.get('vix', 19.5)
     vix_status_disp = macro_summary.get('market_status', '중립')
 

@@ -16,7 +16,13 @@ import numpy as np
 import requests
 import yfinance as yf
 from datetime import datetime
-from data_fetch import extract_single_stock_df, clean_ticker
+from data_fetch import (
+    DEFAULT_USD_KRW_RATE,
+    extract_single_stock_df,
+    clean_ticker,
+    is_krx_ticker_code
+)
+from strategy import compute_dual_stop_loss
 
 _NON_MARKET_TICKERS = {"IRP", "CASH"}
 _KRX_CODE_RE = re.compile(r'^\d[0-9A-Z]{5}$')
@@ -66,8 +72,8 @@ def _fetch_krx_price_naver(code_6: str) -> float:
     return 0.0
 
 
-def _build_tech_metrics(close_s: pd.Series, override_price: float = 0.0) -> tuple:
-    """종가 시리즈와 보정 현재가로부터 실시간 가격 및 이동평균 지표 딕셔너리 생성"""
+def _build_tech_metrics(close_s: pd.Series, override_price: float = 0.0, low_s: pd.Series = None) -> tuple:
+    """종가 시리즈와 보정 현재가로부터 실시간 가격, 이동평균, 20일 전저점 지표 딕셔너리 생성"""
     clean_s = close_s.dropna() if close_s is not None else pd.Series(dtype=float)
     if clean_s.empty and override_price <= 0:
         return 0.0, {}
@@ -75,16 +81,32 @@ def _build_tech_metrics(close_s: pd.Series, override_price: float = 0.0) -> tupl
     curr_p = override_price if override_price > 0 else float(clean_s.iloc[-1])
     if clean_s.empty:
         ma20 = ma50 = ma200 = curr_p
+        pivot_low_20 = None
+        as_of_str = datetime.now().strftime("%Y-%m-%d")
+        gap_flag = False
     else:
         ma20 = float(clean_s.rolling(20, min_periods=1).mean().iloc[-1])
         ma50 = float(clean_s.rolling(50, min_periods=1).mean().iloc[-1])
         ma200 = float(clean_s.rolling(200, min_periods=1).mean().iloc[-1]) if len(clean_s) >= 60 else ma50
+        ref_low = low_s.dropna() if (low_s is not None and not low_s.dropna().empty) else clean_s
+        if len(ref_low) >= 21:
+            pivot_low_20 = float(ref_low.iloc[-21:-1].min())
+        elif len(ref_low) >= 2:
+            pivot_low_20 = float(ref_low.iloc[:-1].min())
+        else:
+            pivot_low_20 = None
+        as_of_str = str(clean_s.index[-1])[:10] if len(clean_s.index) > 0 else datetime.now().strftime("%Y-%m-%d")
+        last_close = float(clean_s.iloc[-1])
+        gap_flag = bool(override_price > 0 and last_close > 0 and abs(override_price - last_close) / last_close > 0.03)
 
     return curr_p, {
         'curr': curr_p,
         'ma20': ma20,
         'ma50': ma50,
         'ma200': ma200,
+        'pivot_low_20': pivot_low_20,
+        'as_of': as_of_str,
+        'gap_flag': gap_flag,
         'above_ma20': curr_p >= ma20,
         'above_ma50': curr_p >= ma50,
         'above_ma200': curr_p >= ma200,
@@ -188,21 +210,29 @@ def classify_asset_category(ticker: str, name: str) -> str:
     if "현금" in name_u or "CASH" in name_u:
         return "💵 안전 현금"
         
-    # 배당 및 인컴 (고배당주 및 미국 30년 국채/월배당 채권형 ETF)
-    if any(k in name_u for k in ["배당", "커버드콜", "인컴", "리츠", "인프라", "위클리", "국채", "채권", "30년", "SOFR", "금리"]) or ticker_u in [
-        "KO", "JNJ", "FAST", "AES", "SCHD", "JEPI", "O", "MO", "402970.KS", "446720.KS", "475720.KS", "475720", "453850.KS", "453850", "476760.KS", "476760", "TLT", "IEF", "SGOV"
+    # 배당 및 인컴 (고배당주 및 미국 30년 국채/월배당 채권형/금리형 ETF)
+    if any(k in name_u for k in ["배당", "커버드콜", "인컴", "리츠", "인프라", "위클리", "국채", "채권", "30년", "SOFR", "금리", "KOFR", "CD금리"]) or ticker_u in [
+        "KO", "JNJ", "FAST", "AES", "SCHD", "JEPI", "JEPQ", "O", "MO",
+        "402970.KS", "402970", "446720.KS", "446720", "448290.KS", "448290",
+        "458730.KS", "458730", "489250.KS", "489250", "475720.KS", "475720",
+        "453850.KS", "453850", "476760.KS", "476760", "441680.KS", "441680",
+        "472170.KS", "472170", "449450.KS", "449450", "459580.KS", "459580",
+        "395170.KS", "395170", "TLT", "IEF", "SGOV"
     ]:
         return "💰 고배당 & 인컴"
         
     # 글로벌 코어 지수
     if any(k in name_u for k in ["S&P500", "S&P 500", "나스닥100", "NASDAQ", "200", "KOSPI200", "IRP"]) or ticker_u in [
-        "360750.KS", "368590.KS", "102110.KS", "SPY", "QQQ", "VOO", "IVV", "IRP"
+        "360750.KS", "360750", "360200.KS", "360200", "368590.KS", "368590",
+        "102110.KS", "102110", "069500.KS", "069500", "133690.KS", "133690",
+        "379800.KS", "379800", "379810.KS", "379810", "446730.KS", "446730",
+        "SPY", "QQQ", "VOO", "IVV", "IRP"
     ]:
         return "🌱 글로벌 코어 지수"
 
     # 테마 & 미래 혁신
-    if any(k in name_u for k in ["로봇", "AI", "인프라", "반도체", "전력", "2차전지", "바이오", "혁신", "휴머노이드"]) or ticker_u in [
-        "487230.KS", "0053L0.KS", "0035T0.KS"
+    if any(k in name_u for k in ["로봇", "AI", "인프라", "반도체", "전력", "2차전지", "바이오", "혁신", "휴머노이드", "테크TOP10"]) or ticker_u in [
+        "487230.KS", "487230", "0053L0.KS", "0053L0", "0035T0.KS", "0035T0", "381170.KS", "381170"
     ]:
         return "🤖 테마 & 미래혁신"
 
@@ -255,14 +285,16 @@ def save_target_allocation(account_targets: dict = None, category_targets: dict 
 
 
 def fetch_live_exchange_rate() -> float:
-    """실시간 USD/KRW 환율 수집"""
+    """실시간 USD/KRW 환율 수집 (실패 시 공통 폴백 DEFAULT_USD_KRW_RATE 반환)"""
     try:
         krw_df = yf.Ticker("KRW=X").history(period="5d")
         if not krw_df.empty and 'Close' in krw_df:
-            return float(krw_df['Close'].dropna().iloc[-1])
+            closes = krw_df['Close'].dropna()
+            if not closes.empty and float(closes.iloc[-1]) > 0:
+                return float(closes.iloc[-1])
     except Exception:
         pass
-    return 1345.0
+    return DEFAULT_USD_KRW_RATE
 
 
 def analyze_my_portfolio(portfolio_data: dict) -> dict:
@@ -301,13 +333,17 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
             is_krx = bool(_KRX_CODE_RE.match(bare_tk))
 
             close_s = pd.Series(dtype=float)
+            low_s = pd.Series(dtype=float)
             try:
                 if not raw_data.empty:
                     df = extract_single_stock_df(raw_data, query_tk)
                     if not df.empty and 'Close' in df.columns and not isinstance(df['Close'], pd.DataFrame):
                         close_s = df['Close'].dropna()
+                        if 'Low' in df.columns and not isinstance(df['Low'], pd.DataFrame):
+                            low_s = df['Low'].dropna()
             except Exception:
                 close_s = pd.Series(dtype=float)
+                low_s = pd.Series(dtype=float)
 
             # 일괄 다운로드에서 누락되었거나(<1일) 실패한 경우 개별 티커 및 .KS/.KQ 교차 조회
             if close_s.empty:
@@ -325,6 +361,8 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
                             cand_s = hist_df['Close'].dropna()
                             if not cand_s.empty:
                                 close_s = cand_s
+                                if 'Low' in hist_df.columns:
+                                    low_s = hist_df['Low'].dropna()
                                 break
                         last_p = getattr(tk_obj.fast_info, 'last_price', None)
                         if last_p and float(last_p) > 0:
@@ -338,7 +376,7 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
             if is_krx and len(close_s) < 5:
                 override_p = _fetch_krx_price_naver(bare_tk)
 
-            curr_p, t_metrics = _build_tech_metrics(close_s, override_price=override_p)
+            curr_p, t_metrics = _build_tech_metrics(close_s, override_price=override_p, low_s=low_s)
             price_map[orig_tk] = curr_p
             tech_map[orig_tk] = t_metrics
 
@@ -381,8 +419,16 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
             # 6대 자산 팩터 카테고리 분류 (사용자 수동 지정값 우선, 미지정 시 자동 분류)
             asset_cat = h.get("asset_category") or classify_asset_category(tk, name)
 
+            # 통화 판별 일원화 (해외 계좌 또는 비원화 해외 티커는 USD 기준)
+            is_usd = is_usd_account or (
+                bool(tk)
+                and not is_krx_ticker_code(tk)
+                and "-KRW" not in str(tk).upper()
+                and str(tk).upper() not in _NON_MARKET_TICKERS
+            )
+
             # 금액 계산 (원화 환산)
-            if is_usd_account:
+            if is_usd:
                 eval_val_krw = shares * live_p * exchange_rate
                 cost_val_krw = shares * avg_p * exchange_rate
                 eval_val_orig = shares * live_p
@@ -405,23 +451,39 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
             acc_cost_stock_krw += cost_val_krw
 
             # ------------------------------------------------------------------
-            # 🩺 Dual-Track AI 종목 진단 로직 (초강력 실전 실행형)
+            # 🩺 Dual-Track AI 종목 진단 로직 (고정 -7% + 구조적 이탈 이중 손절 반영)
             # ------------------------------------------------------------------
             tech = tech_map.get(tk, {})
             above_20 = tech.get('above_ma20', True)
             above_50 = tech.get('above_ma50', True)
             above_200 = tech.get('above_ma200', True)
+            ma50_val = tech.get('ma50')
+            pivot_low_20 = tech.get('pivot_low_20')
+
+            dual_stop = compute_dual_stop_loss(
+                curr_price=live_p,
+                ref_price=avg_p,
+                ma50=ma50_val,
+                pivot_low=pivot_low_20,
+                fixed_stop_pct=0.07
+            )
 
             # 구체적 실전 실행 단가 산출
-            is_usd = (acc_type == "단기퀀트스윙" and "해외" in acc_name) or is_usd_account
-            curr_price_str = f"${live_p:.2f}" if is_usd else f"{int(live_p):,}원"
-            stop_price = round(avg_p * 0.93, 2) if is_usd else int(avg_p * 0.93)
-            stop_price_str = f"${stop_price:.2f}" if is_usd else f"{stop_price:,}원"
-            breakeven_str = f"${avg_p:.2f}" if is_usd else f"{int(avg_p):,}원"
+            def _fmt_px(val: float) -> str:
+                return f"${val:.2f}" if is_usd else f"{int(round(val)):,}원"
+
+            curr_price_str = _fmt_px(live_p)
+            fixed_stop_p = round(dual_stop['fixed_stop_price'], 2) if is_usd else int(dual_stop['fixed_stop_price'])
+            struct_stop_p = round(dual_stop['structural_stop_price'], 2) if is_usd else int(dual_stop['structural_stop_price'])
+            eff_stop_p = round(dual_stop['effective_stop_price'], 2) if is_usd else int(dual_stop['effective_stop_price'])
+            stop_price_str = _fmt_px(eff_stop_p)
+            fixed_stop_str = _fmt_px(fixed_stop_p)
+            struct_stop_str = _fmt_px(struct_stop_p) if struct_stop_p > 0 else fixed_stop_str
+            breakeven_str = _fmt_px(avg_p)
             target_p1 = round(avg_p * 1.15, 2) if is_usd else int(avg_p * 1.15)
-            target_p1_str = f"${target_p1:.2f}" if is_usd else f"{target_p1:,}원"
+            target_p1_str = _fmt_px(target_p1)
             target_p2 = round(avg_p * 1.25, 2) if is_usd else int(avg_p * 1.25)
-            target_p2_str = f"${target_p2:.2f}" if is_usd else f"{target_p2:,}원"
+            target_p2_str = _fmt_px(target_p2)
 
             action_badge = "홀딩"
             action_desc = ""
@@ -447,21 +509,30 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
                     action_color = "orange"
 
             else:
-                # 단기 퀀트 스윙 룰 (마크 미너비니 SEPA & -7% 칼손절)
-                if return_pct <= -7.0:
-                    action_badge = "🚨 [즉시 칼손절 실행]"
+                # 단기 퀀트 스윙 룰 (고정 -7% vs 구조적 이탈 중 먼저 도달하는 기준 적용)
+                if dual_stop['is_fixed_triggered']:
+                    action_badge = "🚨 [즉시 칼손절 실행 (-7%)]"
                     action_desc = (
-                        f"미너비니 -7% 손절선({stop_price_str}) 터치({return_pct:.1f}%)! "
-                        f"{int(shares)}주 전량 시장가 매도하여 약 {int(eval_val_krw):,}원 현금 확보."
+                        f"고정 -7% 손절선({fixed_stop_str}) 도달({return_pct:.1f}%)! "
+                        f"{shares:g}주 전량 시장가 매도하여 약 {int(eval_val_krw):,}원 현금 확보."
                     )
                     action_color = "red"
-                    action_trigger_price = stop_price_str
-                elif not above_50 and return_pct < 0:
-                    action_badge = "⚠️ [반등 시 50% 축소]"
-                    sell_qty = max(1, int(round(shares * 0.5)))
+                    action_trigger_price = fixed_stop_str
+                elif dual_stop['is_structural_triggered'] and return_pct < 0:
+                    action_badge = "🚨 [구조적 이탈 손절경보]"
+                    sell_qty = max(1, int(round(shares * 0.5))) if shares >= 2 else shares
                     action_desc = (
-                        f"50일선 이탈 경고({return_pct:.1f}%). 20일선 부근 반등 시 "
-                        f"{sell_qty}주(50%) 분할 매도하여 리스크 선제 차단."
+                        f"-7%({fixed_stop_str}) 도달 전 구조적 지지({dual_stop['trigger_reason']}, 기준 {struct_stop_str}) 선행 이탈({return_pct:.1f}%)! "
+                        f"즉시 전량 또는 최소 {sell_qty:g}주 선제 손절로 큰 손실 차단."
+                    )
+                    action_color = "red"
+                    action_trigger_price = struct_stop_str
+                elif dual_stop['is_structural_triggered'] and return_pct >= 0:
+                    action_badge = "⚠️ [구조 이탈 비중축소]"
+                    sell_qty = max(1, int(round(shares * 0.5))) if shares >= 2 else shares
+                    action_desc = (
+                        f"수익권({return_pct:+.1f}%)이나 구조적 지지({dual_stop['trigger_reason']}, {struct_stop_str}) 이탈. "
+                        f"{sell_qty:g}주 분할 이익실현 후 잔여 물량 본전({breakeven_str}) 방어."
                     )
                     action_color = "orange"
                     action_trigger_price = breakeven_str
@@ -484,12 +555,15 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
                     action_trigger_price = breakeven_str
                 elif above_20:
                     action_badge = "📈 [추세 홀딩 (20선 위)]"
-                    action_desc = f"20일선 위 상승 정배열 유지 중. 1차 목표가 {target_p1_str}까지 홀딩."
+                    action_desc = (
+                        f"20일선 위 상승 정배열 유지 중. 실효 손절({dual_stop['active_rule']}: {stop_price_str}) 준수 & "
+                        f"1차 목표가 {target_p1_str}까지 홀딩."
+                    )
                     action_color = "green"
                     action_trigger_price = target_p1_str
                 else:
                     action_badge = "⏳ [지지선 관망]"
-                    action_desc = f"단기 눌림목 구간. 손절선({stop_price_str}) 이탈 전까지 홀딩 관망."
+                    action_desc = f"단기 눌림목 구간. 선행 실효 손절선({dual_stop['active_rule']}: {stop_price_str}) 이탈 전까지 홀딩 관망."
                     action_color = "gray"
                     action_trigger_price = stop_price_str
 
@@ -511,6 +585,11 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
                 '월환산배당(원)': monthly_div_krw,
                 '목표비중': target_w,
                 '손절기준가': stop_price_str,
+                '고정손절가': fixed_stop_str,
+                '구조적손절가': struct_stop_str,
+                '손절기준구분': dual_stop['active_rule'],
+                '손절발동여부': bool(dual_stop['is_triggered']),
+                '이중손절사유': dual_stop['trigger_reason'],
                 '본전스탑가': breakeven_str,
                 '1차목표가': target_p1_str,
                 '실행단가': action_trigger_price,
@@ -677,13 +756,16 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
                 curr_w = curr_val / acc_total_val if acc_total_val > 0 else 0
                 target_w = h['목표비중']
                 diff_w = target_w - curr_w
+                is_usd_h = (h.get('통화') == "USD")
 
                 if diff_w > 0.02 and acc_cash >= 30000:
                     needed_krw = min(acc_cash * 0.6, acc_total_val * diff_w)
-                    price_krw = h['현재가']
+                    raw_px = h['현재가']
+                    price_krw = raw_px * exchange_rate if is_usd_h else raw_px
                     buy_qty = int(needed_krw // price_krw) if price_krw > 0 else 0
                     if buy_qty > 0:
                         order_krw = buy_qty * price_krw
+                        order_usd = (buy_qty * raw_px) if is_usd_h else 0.0
                         post_eval = curr_val + order_krw
                         post_w = (post_eval / acc_total_val * 100.0) if acc_total_val > 0 else 0.0
                         
@@ -697,9 +779,10 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
                             '구분': '🌱 장기 정기 적립',
                             '종목명': h['종목명'],
                             '티커': h['티커'],
-                            '현재가': f"{int(price_krw):,}원",
+                            '통화': 'USD' if is_usd_h else 'KRW',
+                            '현재가': f"${raw_px:.2f} (약 {int(price_krw):,}원)" if is_usd_h else f"{int(raw_px):,}원",
                             '추천주문': f"{buy_qty}주 추가 매수",
-                            '주문금액': f"{int(order_krw):,}원",
+                            '주문금액': f"약 {int(order_krw):,}원 (${order_usd:,.1f})" if is_usd_h else f"{int(order_krw):,}원",
                             '이유': f"목표 비중({target_w*100:.0f}%) 대비 {abs(diff_w)*100:.1f}% 결핍",
                             '비중수렴예측': f"{curr_w*100:.1f}% ➔ {post_w:.1f}% (목표 {target_w*100:.0f}%)",
                             '1년후추가배당': f"+연 {add_ann_div:,}원 (월 +{int(add_ann_div/12):,}원)" if add_ann_div > 0 else "-",
@@ -712,36 +795,45 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
                 cur_price = h['현재가']
                 shares = h['수량']
                 eval_krw = h['평가금액(원)']
+                is_usd_h = (h.get('통화') == "USD")
+                price_krw = cur_price * exchange_rate if is_usd_h else cur_price
+                price_disp = f"${cur_price:.2f} (약 {int(price_krw):,}원)" if is_usd_h else f"{int(cur_price):,}원"
+                eval_usd = (eval_krw / exchange_rate) if (is_usd_h and exchange_rate > 0) else 0.0
 
-                if ret_p <= -7.0:
+                if ret_p <= -7.0 or (bool(h.get('손절발동여부', False)) and ret_p < 0):
+                    stop_rule = h.get('손절기준구분', '고정 -7%')
+                    stop_reason = h.get('이중손절사유', '손절 기준 도달')
                     order_suggestions.append({
                         '계좌': acc_name,
                         '구분': '🚨 리스크 손절 청산',
                         '종목명': h['종목명'],
                         '티커': h['티커'],
-                        '현재가': f"${cur_price:.2f}" if "해외" in acc_name else f"{int(cur_price):,}원",
-                        '추천주문': f"{int(shares)}주 전량 매도 (손절)",
-                        '주문금액': f"약 {int(eval_krw):,}원 회수",
-                        '이유': f"손절 기준(-7%) 도달 ({ret_p:.1f}%) ➔ 추가 손실 차단",
+                        '통화': 'USD' if is_usd_h else 'KRW',
+                        '현재가': price_disp,
+                        '추천주문': f"{shares:g}주 전량 매도 (손절)",
+                        '주문금액': f"약 {int(eval_krw):,}원 (${eval_usd:,.1f}) 회수" if is_usd_h else f"약 {int(eval_krw):,}원 회수",
+                        '이유': f"이중손절 [{stop_rule}: {stop_reason}] ({ret_p:.1f}%) ➔ 추가 손실 차단",
                         '비중수렴예측': f"스윙 리스크 0% 제거 ➔ 안전 현금 {int(eval_krw):,}원 전환",
                         '1년후추가배당': "-",
-                        '3년후복리예측': f"원금 회수로 차기 VCP 대장주(손익비 1:3) 진입 시드 확보"
+                        '3년후복리예측': "원금 회수로 차기 VCP 대장주(손익비 1:3) 진입 시드 확보"
                     })
                 elif ret_p >= 15.0:
                     tp_qty = max(1, int(shares // 3))
-                    tp_val = tp_qty * cur_price * (exchange_rate if "해외" in acc_name else 1.0)
+                    tp_krw = tp_qty * price_krw
+                    tp_usd = tp_qty * cur_price if is_usd_h else 0.0
                     order_suggestions.append({
                         '계좌': acc_name,
                         '구분': '💰 분할 익절 & 본전스탑',
                         '종목명': h['종목명'],
                         '티커': h['티커'],
-                        '현재가': f"${cur_price:.2f}" if "해외" in acc_name else f"{int(cur_price):,}원",
+                        '통화': 'USD' if is_usd_h else 'KRW',
+                        '현재가': price_disp,
                         '추천주문': f"{tp_qty}주 1/3 분할 익절",
-                        '주문금액': f"약 {int(tp_val):,}원 실현",
+                        '주문금액': f"약 {int(tp_krw):,}원 (${tp_usd:,.1f}) 실현" if is_usd_h else f"약 {int(tp_krw):,}원 실현",
                         '이유': f"+{ret_p:.1f}% 수익권 도달! 1/3 수익 확정 및 잔여 물량 본전스탑",
-                        '비중수렴예측': f"현금 {int(tp_val):,}원 확정 + 나머지 무위험 추세 추종",
+                        '비중수렴예측': f"현금 {int(tp_krw):,}원 확정 + 나머지 무위험 추세 추종",
                         '1년후추가배당': "-",
-                        '3년후복리예측': f"확정 수익 복리 재투자로 계좌 승률 극대화"
+                        '3년후복리예측': "확정 수익 복리 재투자로 계좌 승률 극대화"
                     })
 
     total_pnl_krw = total_net_worth - total_cost_basis
@@ -1176,7 +1268,7 @@ def get_tax_leakage_diagnosis(analysis: dict) -> dict:
     절세계좌(연금/ISA) 활용 시 10년 복리 절세 이득액을 정밀 산출 (Step 3 구체화)
     """
     all_h = analysis.get('all_holdings_df', pd.DataFrame())
-    exchange_rate = analysis.get('exchange_rate', 1430.0)
+    exchange_rate = analysis.get('exchange_rate', DEFAULT_USD_KRW_RATE)
     
     taxable_eval = 0.0
     taxable_div_krw = 0.0
