@@ -411,9 +411,10 @@ def run_expert_quant_advisor(user_prompt: str, analysis: dict = None, macro_summ
     prompt_low = user_prompt.lower()
 
     # --------------------------------------------------------------------------
-    # 1. 종합 계좌 건강검진 / 총평 / 포트폴리오 진단
+    # 1. 종합 계좌 건강검진 / 총평 / 포트폴리오 진단 (손절/VIX 전용 질의는 아래 전용 분기 우선)
     # --------------------------------------------------------------------------
-    if any(k in prompt_low for k in ["건강검진", "진단", "총평", "상태", "점검", "포트폴리오"]):
+    _is_specific_intent = any(k in prompt_low for k in ["손절", "이탈", "리스크", "청산", "탈출", "vix", "공포", "국면", "타이밍", "10년", "복리", "파이프라인"])
+    if not _is_specific_intent and any(k in prompt_low for k in ["건강검진", "진단", "총평", "상태", "점검", "포트폴리오"]):
         res = "### 🏛️ [월가 수석 PB] 대표님의 5대 금융자산 정밀 건강검진 보고서\n\n"
         res += (
             f"대표님, 현재 대표님의 총 평가 자산은 **{int(total_worth):,}원**이며, "
@@ -448,7 +449,7 @@ def run_expert_quant_advisor(user_prompt: str, analysis: dict = None, macro_summ
         
         step1_txt = f"목표 비중 대비 부족한 **[{under_accs[0].get('account')}]** 계좌에 이번 달 적립금을 우선 배분하여 밸런스를 회복하십시오." if under_accs else "현재 5대 계좌의 비중 밸런스가 매우 양호하므로 정기 적립을 지속하십시오."
         step2_txt = "연금저축 및 ISA 계좌 내 200일선 우상향 코어 ETF(S&P500, 배당다우존스)에서 발생하는 배당금을 100% 즉시 재투자(DRIP)하십시오."
-        step3_txt = "일반계좌 내 단기 스윙 종목은 매수가 대비 -7% 손절 원칙을 철저히 준수하여 계좌 원금을 방어하십시오."
+        step3_txt = "일반계좌 내 단기 스윙 종목은 고정 -7% 손절과 구조적 지지 이탈(50일선·전저점 하회) 중 먼저 도달하는 이중 손절 기준으로 원금을 방어하십시오."
 
         res += f"1. **{step1_txt}**\n"
         res += f"2. **{step2_txt}**\n"

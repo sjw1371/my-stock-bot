@@ -297,6 +297,17 @@ def fetch_live_exchange_rate() -> float:
     return DEFAULT_USD_KRW_RATE
 
 
+def _safe_float(val, default: float = 0.0) -> float:
+    """None, NaN, 빈 문자열 등을 안전하게 실수로 변환"""
+    if val is None or val == "":
+        return float(default)
+    try:
+        res = float(val)
+        return float(default) if pd.isna(res) else res
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def analyze_my_portfolio(portfolio_data: dict) -> dict:
     """
     내 5대 계좌의 실시간 시세를 조회하고, 손익/비중/종합 진단 및 주문표 산출
@@ -393,8 +404,8 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
 
     for acc_name, acc_info in accounts.items():
         acc_type = acc_info.get("type", "장기적립")
-        cash_krw = float(acc_info.get("cash_krw", 0))
-        cash_usd = float(acc_info.get("cash_usd", 0))
+        cash_krw = _safe_float(acc_info.get("cash_krw", 0), 0.0)
+        cash_usd = _safe_float(acc_info.get("cash_usd", 0), 0.0)
         total_acc_cash_krw = cash_krw + (cash_usd * exchange_rate)
 
         acc_eval_stock_krw = 0.0
@@ -405,12 +416,12 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
         is_usd_account = ("해외" in acc_name)
 
         for h in acc_info.get("holdings", []):
-            tk = h.get("ticker", "")
-            name = h.get("name", tk)
-            shares = float(h.get("shares", 0))
-            avg_p = float(h.get("avg_price", 0))
-            div_yield = float(h.get("dividend_yield", 0.0))
-            target_w = float(h.get("target_weight", 0.1))
+            tk = str(h.get("ticker") or "").strip()
+            name = str(h.get("name") or tk).strip()
+            shares = _safe_float(h.get("shares"), 0.0)
+            avg_p = _safe_float(h.get("avg_price"), 0.0)
+            div_yield = _safe_float(h.get("dividend_yield"), 0.0)
+            target_w = _safe_float(h.get("target_weight"), 0.1)
 
             live_p = price_map.get(tk, 0.0)
             if live_p <= 0:
@@ -612,7 +623,7 @@ def analyze_my_portfolio(portfolio_data: dict) -> dict:
         acc_total_eval_krw = acc_eval_stock_krw + total_acc_cash_krw
         
         # 순투입원금(순입금액) 기반 원금 정확 계산 (미입력 시 주식매수가+현금 fallback)
-        acc_net_deposit = float(acc_info.get("net_deposit", 0.0))
+        acc_net_deposit = _safe_float(acc_info.get("net_deposit"), 0.0)
         if acc_net_deposit > 0:
             acc_total_cost_krw = acc_net_deposit
             acc_cost_type = "순입금액 기준 (정확)"

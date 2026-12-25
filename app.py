@@ -542,12 +542,12 @@ with tab_my_account:
                     is_usd_acc = ("해외" in acc_name)
 
                     for h in target_acc_info.get("holdings", []):
-                        tk = str(h.get('ticker', '')).strip()
-                        nm = str(h.get('name', tk))
-                        sh = float(h.get('shares', 0.0))
-                        ap = float(h.get('avg_price', 0.0))
-                        cat = h.get('asset_category', '기타')
-                        tgt_w = float(h.get('target_weight', 0.0))
+                        tk = str(h.get('ticker') or '').strip()
+                        nm = str(h.get('name') or tk)
+                        sh = float(h.get('shares')) if (h.get('shares') is not None and pd.notna(h.get('shares'))) else 0.0
+                        ap = float(h.get('avg_price')) if (h.get('avg_price') is not None and pd.notna(h.get('avg_price'))) else 0.0
+                        cat = h.get('asset_category') or classify_asset_category(tk, nm)
+                        tgt_w = float(h.get('target_weight')) if (h.get('target_weight') is not None and pd.notna(h.get('target_weight'))) else 0.0
 
                         if tk in acc_holdings_eval_map:
                             h_eval = acc_holdings_eval_map[tk]
@@ -586,7 +586,7 @@ with tab_my_account:
                     with st.form(key=f"fast_edit_form_{acc_name}"):
                         e_c1, e_c2, e_c3 = st.columns([1.4, 1.0, 1.0])
                         with e_c1:
-                            curr_net_dep = int(target_acc_info.get("net_deposit", 0))
+                            curr_net_dep = int(target_acc_info.get("net_deposit") or 0)
                             new_net_deposit = st.number_input(
                                 f"💰 순투입원금 (원)",
                                 value=curr_net_dep,
@@ -597,14 +597,14 @@ with tab_my_account:
                         with e_c2:
                             new_cash_krw = st.number_input(
                                 f"💵 원화 현금 잔고 (KRW)",
-                                value=int(target_acc_info.get("cash_krw", 0)),
+                                value=int(target_acc_info.get("cash_krw") or 0),
                                 step=10000,
                                 key=f"cash_krw_{acc_name}"
                             )
                         with e_c3:
                             new_cash_usd = st.number_input(
                                 f"💲 달러 현금 잔고 (USD)",
-                                value=float(target_acc_info.get("cash_usd", 0.0)),
+                                value=float(target_acc_info.get("cash_usd") or 0.0),
                                 step=10.0,
                                 key=f"cash_usd_{acc_name}"
                             )
@@ -625,10 +625,20 @@ with tab_my_account:
                         if not h_df.empty:
                             if 'dividend_yield' not in h_df.columns:
                                 h_df['dividend_yield'] = 0.0
+                            else:
+                                h_df['dividend_yield'] = pd.to_numeric(h_df['dividend_yield'], errors='coerce').fillna(0.0)
                             if 'target_weight' not in h_df.columns:
                                 h_df['target_weight'] = 0.10
+                            else:
+                                h_df['target_weight'] = pd.to_numeric(h_df['target_weight'], errors='coerce').fillna(0.10)
+                            _default_cat = "🌱 글로벌 코어 지수" if "연금" in acc_name else "🚀 퀀트 스윙 & 모멘텀"
                             if 'asset_category' not in h_df.columns:
-                                h_df['asset_category'] = "🌱 글로벌 코어 지수" if "연금" in acc_name else "🚀 퀀트 스윙 & 모멘텀"
+                                h_df['asset_category'] = _default_cat
+                            else:
+                                h_df['asset_category'] = h_df.apply(
+                                    lambda r: r['asset_category'] if (pd.notna(r['asset_category']) and str(r['asset_category']).strip()) else classify_asset_category(r.get('ticker', ''), r.get('name', '')),
+                                    axis=1
+                                )
 
                             # 📊 실시간 평가금액 기반 '계좌 내 현재비중(%)' 및 '전체 포트폴리오 비중(%)' 계산
                             curr_weights = []
@@ -658,7 +668,7 @@ with tab_my_account:
                             h_df = pd.DataFrame(columns=["ticker", "name", "shares", "avg_price", "curr_weight_pct", "total_weight_pct", "target_weight", "dividend_yield", "asset_category"])
 
                         # 목표비중 합계 검증
-                        target_sum = float(h_df['target_weight'].sum()) if ('target_weight' in h_df.columns and not h_df.empty) else 0.0
+                        target_sum = float(pd.to_numeric(h_df['target_weight'], errors='coerce').fillna(0.0).sum()) if ('target_weight' in h_df.columns and not h_df.empty) else 0.0
                         status_icon = "✅ 적정" if abs(target_sum - 1.0) <= 0.01 else ("⚠️ 100% 미달" if target_sum < 1.0 else "⚠️ 100% 초과")
                         st.caption(f"💡 **현재비중(%)**은 계좌 내 실시간 비중, **전체비중(%)**은 전체 자산 대비 비중입니다. **목표비중(0~1)** 합계: **{target_sum*100:.1f}%** | {status_icon}")
 
@@ -685,8 +695,8 @@ with tab_my_account:
                             diff_lines = []
                             for _, row in h_df.iterrows():
                                 nm    = str(row.get('name', row.get('ticker', '')))
-                                curr  = float(row.get('curr_weight_pct', 0.0))
-                                tgt   = float(row.get('target_weight', 0.0)) * 100.0
+                                curr  = float(row.get('curr_weight_pct', 0.0)) if pd.notna(row.get('curr_weight_pct')) else 0.0
+                                tgt   = (float(row.get('target_weight', 0.0)) if pd.notna(row.get('target_weight')) else 0.0) * 100.0
                                 diff  = curr - tgt
                                 arrow = "🔺" if diff > 3.0 else ("🔻" if diff < -3.0 else "✅")
                                 diff_lines.append(f"{arrow} **{nm}**: 계좌 {curr:.1f}% → 목표 {tgt:.1f}% ({diff:+.1f}%)")
@@ -701,13 +711,22 @@ with tab_my_account:
                             target_acc_info["net_deposit"] = new_net_deposit
                             target_acc_info["cash_krw"] = new_cash_krw
                             target_acc_info["cash_usd"] = new_cash_usd
-                            # 표시용 임시 컬럼 curr_weight_pct, total_weight_pct 제거 및 티커 표준화 후 저장
+                            # 표시용 임시 컬럼 제거, 티커 표준화 및 결측 수치 안전 기본값 보정 후 저장
                             clean_holdings = []
                             for rec in edited_h_df.to_dict(orient="records"):
                                 rec.pop("curr_weight_pct", None)
                                 rec.pop("total_weight_pct", None)
-                                if rec.get("ticker"):
-                                    rec["ticker"] = normalize_portfolio_ticker(rec["ticker"])
+                                tk_raw = str(rec.get("ticker") or "").strip()
+                                if not tk_raw:
+                                    continue
+                                rec["ticker"] = normalize_portfolio_ticker(tk_raw)
+                                rec["name"] = str(rec.get("name") or rec["ticker"]).strip()
+                                rec["shares"] = 0.0 if (rec.get("shares") is None or pd.isna(rec.get("shares"))) else float(rec["shares"])
+                                rec["avg_price"] = 0.0 if (rec.get("avg_price") is None or pd.isna(rec.get("avg_price"))) else float(rec["avg_price"])
+                                rec["target_weight"] = 0.10 if (rec.get("target_weight") is None or pd.isna(rec.get("target_weight"))) else float(rec["target_weight"])
+                                rec["dividend_yield"] = 0.0 if (rec.get("dividend_yield") is None or pd.isna(rec.get("dividend_yield"))) else float(rec["dividend_yield"])
+                                if not rec.get("asset_category") or pd.isna(rec.get("asset_category")):
+                                    rec["asset_category"] = classify_asset_category(rec["ticker"], rec["name"])
                                 clean_holdings.append(rec)
                             target_acc_info["holdings"] = clean_holdings
                             raw_p_data["accounts"][acc_name] = target_acc_info
